@@ -12,12 +12,12 @@ Native C++20, Apple Silicon Metal, and Python (`nanobind`) engine for differenti
   - **UMA CPU/GPU handoff**: Active fronts below `gpu_threshold` (default `8192`) stay on C++20 CPU FP32 with zero dispatch regression (`1.00x` parity on small fronts).
 - **Exact noise channels & truncation**: Physical 1-qubit (`Noise1QDepol`: $1 - \frac{4}{3}p_1$) and 2-qubit (`Noise2QDepol`: $1 - \frac{16}{15}p_2$ once per non-identity 2Q support) depolarizing Kraus channels; `max_weight`, `min_abs_coeff`, and `max_terms` truncation with exact `truncated_l2_norm` and GPU term counters.
 - **Differentiation & commutator algebra**:
-  - CPU supports both 2-pass `rewindgradient` (untruncated noiseless) and exact `Checkpointed` reverse-mode VJP (truncated/noisy); Metal implements pooled batched GPU `Checkpointed` VJP.
+  - CPU supports both 2-pass `rewindgradient` (untruncated noiseless) and `Checkpointed` reverse-mode VJP (truncated/noisy); Metal implements memory-budgeted pooled GPU `Checkpointed` VJP (`ad_memory_budget_mb`, default `2048` MiB).
   - Shared `commutator_i` ($i[H, O]$), `variational_action` ($2^{-N}\mathrm{Tr}(G^2)$), and `inner_product_hs` ($2^{-N}\mathrm{Tr}(AB)$) for counterdiabatic / Krylov calculations.
 
 ## Build & Test
 
-Requires macOS on Apple Silicon with Xcode / Metal toolchain, CMake >= 3.24, and Python >= 3.11.
+Requires macOS on Apple Silicon with Xcode / Metal toolchain, CMake >= 3.24 (default Unix Makefiles; Ninja is not required), and Python >= 3.11.
 
 ### C++20 & Metal CTest Suite
 
@@ -55,10 +55,10 @@ val, evolved, stats = pm.propagate(
     obs, circ, trunc=trunc, init_state=pm.InitialState.Plus, backend="metal"
 )
 
-# Checkpointed reverse-mode AD on Metal GPU
+# Checkpointed reverse-mode AD on Metal GPU (memory-budgeted replay pool)
 val_g, grad_gates, stats_g = pm.propagate_with_grad(
     obs, circ, trunc=trunc, init_state=pm.InitialState.Plus,
-    mode="checkpointed", backend="metal"
+    mode="checkpointed", backend="metal", ad_memory_budget_mb=2048
 )
 grad_params = pm.aggregate_param_grads(circ, grad_gates)
 
@@ -69,25 +69,35 @@ comm = pm.commutator_i(H, O)
 action = pm.variational_action(comm)  # 4.0
 ```
 
+## Known Limits & Approximations
+
+- **Metal FP32 precision**: Apple7 Metal shaders operate in `float32` only (`dtype="float32"`). Use `backend="cpu"` with `dtype="float64"` when FP64 precision is required.
+- **Metal AD mode & memory budget**: Metal AD supports `mode="checkpointed"` only (CPU supports both `checkpointed` and untruncated noiseless `rewind`). GPU replay arenas are bounded by `ad_memory_budget_mb` (default `2048` MiB); segments whose replay pool would exceed the budget are automatically sub-windowed within the configured cap.
+- **Exact vs. truncated AD semantics**: Untruncated Checkpointed AD (`min_abs_coeff == 0`, `max_terms == 0`) preserves exact-zero active terms produced by destructive interference (e.g., $\cos(\pi/4) - \sin(\pi/4) = 0$) so terminal and mid-circuit adjoints remain exact. Truncated AD (`min_abs_coeff > 0` or `max_terms > 0`) differentiates the truncated forward trajectory via straight-through VJP over surviving terms (dropped terms receive zero adjoint).
+- **Explicit runtime guards**: Differentiating a rotation gate within `1e-12` of a multiple of $\pi/2$ raises `ValueError` (warm-start parameterized angles off multiples of $\pi/2$). `max_freq > 0` and `max_sins > 0` truncation parameters are not implemented and raise `ValueError`.
+
 ## Apple M1 Max Benchmarks (Interleaved A/B/B/A)
 
-Measured on an idle Apple M1 Max (Apple7, 32 GPU cores, 10 CPU cores [8P+2E], 32 GB UMA, 320 GB/s sustained DRAM Roofline), 3 interleaved blocks (6 timed runs/arm) after warmup, with `cpu_fallback_pairs = 0` on all workloads and exact GPU byte counters (`total_input_terms` + `total_output_terms`).
+Measured on an idle Apple M1 Max on AC power (Apple7, 32 GPU cores, 10 CPU cores [8P+2E], 32 GB UMA, 320 GB/s sustained DRAM Roofline), 3 interleaved A/B/B/A blocks (6 timed runs/arm) after warmup, with `cpu_fallback_pairs = 0` on all workloads and exact GPU byte counters (`total_input_terms` + `total_output_terms`).
 
-### Metal GPU vs. `pauli-metal` C++20 CPU (FP32, 1T)
+### Metal GPU (`float32`) vs. `pauli-metal` C++20 CPU (`float32`, 1 thread)
 
-| Workload | Qubits (`W`) | Peak Terms | CPU32 Med | Metal Med | Speedup | Exact BW (`%320 GB/s`) | `|Metal - CPU32|` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 799.1 ms | **194.6 ms** | **4.11x** | 101.6 GB/s (31.7%) | `1.06e-08` |
-| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 1,270.6 ms | **252.4 ms** | **5.03x** | 119.9 GB/s (37.5%) | `8.36e-09` |
-| 156q Heavy-Hex Noisy `M=4, p2=0.01` | 156 (`4`) | 129,442 | 1,143.8 ms | **255.1 ms** | **4.48x** | **133.3 GB/s (41.7%)** | `5.65e-09` |
-| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 3,324.4 ms | **406.4 ms** | **8.18x** | 53.7 GB/s (16.8%) | `3.24e-08` |
-| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 2,289.2 ms | **294.0 ms** | **7.79x** | 104.7 GB/s (32.7%) | `1.29e-08` |
-| 156q Heavy-Hex **AD** `M=2, p2=0.01` | 156 (`4`) | 67,737 | 3,628.3 ms | **707.9 ms** | **5.13x** | 40.7 GB/s (12.7%) | `6.26e-09` |
-| Small-front negative control (`< 8192`) | 156 (`4`) | 4,359 | 12.35 ms | **12.34 ms** | **1.00x** | 0.0 (CPU UMA path) | `0.00e+00` |
+AD workloads (`W3a`/`W3b`) use identical `checkpoint_stride = 48` on both CPU and Metal and verify both scalar expectation parity and per-gate gradient parity (`max|grad_metal - grad_cpu32|`).
 
-### Metal GPU vs. `paulistrings-rs` v0.2.0 (10-Core Rayon Rust CPU)
+| Workload | Qubits (`W`) | Peak Terms | CPU32 Med | Metal Med | Speedup | Exact BW (`%320 GB/s`) | `|Metal - CPU32|` | `max|g_M - g_C|` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 814.3 ms | **196.5 ms** | **4.14x** | 100.6 GB/s (31.4%) | `1.06e-08` | — |
+| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 1,301.7 ms | **254.2 ms** | **5.12x** | 119.1 GB/s (37.2%) | `8.36e-09` | — |
+| 156q Heavy-Hex Noisy `M=4, p2=0.01` | 156 (`4`) | 129,442 | 1,182.9 ms | **248.2 ms** | **4.77x** | **137.1 GB/s (42.8%)** | `5.65e-09` | — |
+| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 3,402.4 ms | **417.5 ms** | **8.15x** | 52.3 GB/s (16.3%) | `3.24e-08` | — |
+| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 2,342.1 ms | **294.5 ms** | **7.95x** | 104.5 GB/s (32.7%) | `1.29e-08` | — |
+| 156q Heavy-Hex **AD** `M=1, stride=48` | 156 (`4`) | 43,034 | 730.3 ms | **199.3 ms** | **3.66x** | 29.3 GB/s (9.1%) | `2.12e-09` | `5.21e-08` |
+| 156q Heavy-Hex **AD** `M=2, stride=48` | 156 (`4`) | 67,737 | 3,267.1 ms | **569.6 ms** | **5.74x** | 50.5 GB/s (15.8%) | `6.26e-09` | `1.47e-07` |
+| Small-front negative control (`< 8192`) | 156 (`4`) | 4,359 | 12.50 ms | **12.49 ms** | **1.00x** | 0.0 (CPU UMA path) | `0.00e+00` | — |
 
-Identical exported circuits and truncation cutoffs (`And(WeightCutoff, CoefficientThreshold)`). Note: `paulistrings-rs` v0.2.0 stores `Complex64` coefficients (16 B/coeff, FP64) across 10 CPU threads, whereas `pauli-metal` stores real `float32` coefficients (4 B/coeff) on Metal GPU and additionally supports native GPU Checkpointed AD. CPU FP64 parity against `paulistrings-rs` is `< 1e-12` on all four workloads.
+### Metal GPU (`float32`) vs. `paulistrings-rs` v0.2.0 (10-Core Rayon Rust CPU, `Complex64`)
+
+Identical exported circuits and truncation cutoffs (`And(WeightCutoff, CoefficientThreshold)`). Comparison context: `paulistrings-rs` v0.2.0 stores `Complex64` coefficients (16 B/coeff, FP64) across 10 CPU threads, whereas `pauli-metal` stores real `float32` coefficients (4 B/coeff) on Metal GPU and additionally supports native GPU Checkpointed AD. Single-threaded C++ CPU FP64 parity against `paulistrings-rs` is `< 1e-12` on all four workloads.
 
 | Workload | Qubits (`W`) | Peak Terms | `paulistrings-rs` 10T | `pauli-metal` Metal | Metal vs. Rust 10T | `|Metal - Rust|` |
 |---|---:|---:|---:|---:|---:|---:|
