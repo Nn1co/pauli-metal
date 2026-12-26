@@ -479,6 +479,98 @@ void test_ad_exact_zero_cancellation() {
   }
 }
 
+// Regression test for memory-budgeted adaptive GPU AD checkpoint sub-windowing.
+void test_ad_memory_budgeted_window() {
+  // Case 1: W=4 (N=130), 28-gate mixed Clifford+Noise+Rotation circuit with stride=28.
+  // At W=4, min pool_cap=4096 -> ~295 KiB/arena; ad_memory_budget_mb=1 caps win_cap=2 (14 sub-windows).
+  {
+    constexpr uint32_t N = 130;
+    pauli::Circuit<4> c(N);
+    for (uint32_t i = 0; i < 6; ++i) {
+      c.add_clifford(pauli::CliffordType::H, i);
+      c.add_rotation(pauli::Pauli256::single(i, pauli::SinglePauli::X), 0.17 + 0.03 * i, 0);
+      c.add_rotation(make_2q<4>(i, pauli::SinglePauli::Z, i + 1u, pauli::SinglePauli::Z), -0.23, 1);
+      c.add_rotation(make_2q<4>(i, pauli::SinglePauli::Y, i + 1u, pauli::SinglePauli::Z), -0.19, 2);
+      c.add_noise_2q(i, i + 1u, 0.015);
+    }
+    pauli::PauliSum<4, float> obs;
+    for (uint32_t i = 0; i < 6; ++i) {
+      obs.add_term(make_2q<4>(i, pauli::SinglePauli::Z, i + 1u, pauli::SinglePauli::Z), 1.0f);
+    }
+    pauli::TruncationConfig trunc;
+    trunc.max_weight = 4;
+    trunc.min_abs_coeff = 1e-4;
+
+    const auto cpu_g = pauli::propagate_with_grad(
+        obs, c, trunc, pauli::InitialState::Plus, pauli::GradMode::Checkpointed, 30);
+
+    pauli::MetalConfig cfg_default{};
+    cfg_default.gpu_threshold = 0;
+    cfg_default.ad_memory_budget_mb = 2048;
+    const auto gpu_default = pauli::propagate_with_grad_metal(
+        obs, c, trunc, pauli::InitialState::Plus, 30, cfg_default);
+
+    pauli::MetalConfig cfg_tiny{};
+    cfg_tiny.gpu_threshold = 0;
+    cfg_tiny.ad_memory_budget_mb = 1;  // Forces win_cap=2 sub-windowing!
+    const auto gpu_tiny = pauli::propagate_with_grad_metal(
+        obs, c, trunc, pauli::InitialState::Plus, 30, cfg_tiny);
+
+    CHECK(std::abs(gpu_tiny.expectation - cpu_g.expectation) < 1e-5);
+    CHECK(std::abs(gpu_tiny.expectation - gpu_default.expectation) < 1e-6);
+    CHECK(gpu_tiny.grad_gates.size() == cpu_g.grad_gates.size());
+    for (std::size_t i = 0; i < cpu_g.grad_gates.size(); ++i) {
+      CHECK(std::abs(gpu_tiny.grad_gates[i] - cpu_g.grad_gates[i]) < 1e-5);
+      CHECK(std::abs(gpu_tiny.grad_gates[i] - gpu_default.grad_gates[i]) < 1e-6);
+    }
+    for (std::size_t p = 0; p < cpu_g.grad_params.size(); ++p) {
+      CHECK(std::abs(gpu_tiny.grad_params[p] - cpu_g.grad_params[p]) < 1e-5);
+    }
+  }
+
+  // Case 2: Large initial front (~10k terms, W=4 -> est_arena_bytes ~1.73 MiB > 1 MiB) forcing win_cap=1!
+  {
+    constexpr uint32_t N = 130;
+    pauli::PauliSum<4, float> obs;
+    obs.reserve(10000);
+    obs.add_term(make_2q<4>(0, pauli::SinglePauli::Z, 1, pauli::SinglePauli::Z), 1.0f);
+    obs.add_term(make_2q<4>(1, pauli::SinglePauli::Z, 2, pauli::SinglePauli::Z), 1.0f);
+    for (uint32_t mask = 1u; mask < 9999u; ++mask) {
+      pauli::Pauli256 w{};
+      w.x[0] = static_cast<uint64_t>(mask) << 4u;  // Commutes with gates on qubits 0..3
+      obs.add_term(w, 0.25f);
+    }
+    pauli::Circuit<4> c(N);
+    c.add_rotation(pauli::Pauli256::single(0, pauli::SinglePauli::X), 0.31, 0);
+    c.add_rotation(make_2q<4>(0, pauli::SinglePauli::Y, 1, pauli::SinglePauli::Z), -0.27, 1);
+    c.add_clifford(pauli::CliffordType::CNOT, 0, 2);
+    c.add_rotation(pauli::Pauli256::single(1, pauli::SinglePauli::X), 0.43, 0);
+    c.add_noise_2q(1, 2, 0.02);
+    c.add_rotation(make_2q<4>(1, pauli::SinglePauli::Z, 2, pauli::SinglePauli::Y), 0.29, 1);
+
+    const auto cpu_g = pauli::propagate_with_grad(
+        obs, c, pauli::TruncationConfig::exact(), pauli::InitialState::Plus,
+        pauli::GradMode::Checkpointed, 6);
+
+    pauli::MetalConfig cfg_default{};
+    cfg_default.ad_memory_budget_mb = 2048;
+    const auto gpu_default = pauli::propagate_with_grad_metal(
+        obs, c, pauli::TruncationConfig::exact(), pauli::InitialState::Plus, 6, cfg_default);
+
+    pauli::MetalConfig cfg_win1{};
+    cfg_win1.ad_memory_budget_mb = 1;  // Forces win_cap=1 (6 single-gate sub-windows)!
+    const auto gpu_win1 = pauli::propagate_with_grad_metal(
+        obs, c, pauli::TruncationConfig::exact(), pauli::InitialState::Plus, 6, cfg_win1);
+
+    CHECK(std::abs(gpu_win1.expectation - cpu_g.expectation) < 1e-4);
+    CHECK(std::abs(gpu_win1.expectation - gpu_default.expectation) < 1e-5);
+    for (std::size_t i = 0; i < cpu_g.grad_gates.size(); ++i) {
+      CHECK(std::abs(gpu_win1.grad_gates[i] - cpu_g.grad_gates[i]) < 1e-5);
+      CHECK(std::abs(gpu_win1.grad_gates[i] - gpu_default.grad_gates[i]) < 1e-6);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -495,9 +587,11 @@ int main() {
   test_156q_multistep_parity();
   test_p2_hardening_and_telemetry();
   test_ad_exact_zero_cancellation();
+  test_ad_memory_budgeted_window();
 
   std::cout << "ALL pauli_metal GPU TESTS PASSED (W=1/2/4 parity, forced delta==0, Tier-1 split, "
                "Tier-2 CPU UMA fallback, GPU Checkpointed AD + guards, 156q W=4 multistep, "
-               "P2 clamp/noise-max-weight/exact-telemetry, AD exact-zero cancellation)\n";
+               "P2 clamp/noise-max-weight/exact-telemetry, AD exact-zero cancellation, "
+               "AD memory-budgeted window)\n";
   return 0;
 }

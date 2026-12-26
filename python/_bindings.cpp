@@ -388,7 +388,8 @@ py_propagate_with_grad(const PyPauliSum& obs,
                        const std::string& mode_str,
                        std::size_t checkpoint_stride,
                        const std::string& backend,
-                       std::size_t gpu_threshold) {
+                       std::size_t gpu_threshold,
+                       std::size_t ad_memory_budget_mb) {
   check_same_qubits(obs.num_qubits, circ.num_qubits, "propagate_with_grad");
   if (backend != "cpu" && backend != "metal") {
     throw std::invalid_argument("backend must be 'cpu' or 'metal', got: " + backend);
@@ -406,6 +407,7 @@ py_propagate_with_grad(const PyPauliSum& obs,
     }
     pauli::MetalConfig cfg{};
     cfg.gpu_threshold = gpu_threshold;
+    cfg.ad_memory_budget_mb = ad_memory_budget_mb;
     return std::visit(
         [&](const auto& ps)
             -> std::tuple<double, nb::ndarray<nb::numpy, double, nb::ndim<1>>, pauli::PropagationStats> {
@@ -613,7 +615,8 @@ NB_MODULE(_core, m) {
         nb::arg("mode") = "checkpointed",
         nb::arg("checkpoint_stride") = 0,
         nb::arg("backend") = "cpu",
-        nb::arg("gpu_threshold") = 8192);
+        nb::arg("gpu_threshold") = 8192,
+        nb::arg("ad_memory_budget_mb") = 2048);
 
   m.def("aggregate_param_grads",
         &py_aggregate_param_grads,

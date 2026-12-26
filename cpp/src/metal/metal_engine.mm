@@ -1636,13 +1636,24 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
   auto& rt = MetalRuntime::instance();
   const auto& pso = rt.wp[width_index<W>()];
 
-  // Reusable GPU arena pool allocated ONCE across all backward segments (zero VM page-fault churn!).
+  // Memory-budgeted reusable GPU arena pool allocated ONCE across all backward segments.
+  // Each arena holds x_buf + z_buf (16*W B/slot) + c_buf (4 B/slot) + adj_buf (4 B/slot) + bucket arrays.
   const std::size_t global_peak = std::max<std::size_t>(res.stats.peak_terms, 64u);
   const uint32_t pool_bits = choose_initial_bits<W>(circuit.num_qubits, global_peak, cfg);
   const uint32_t pool_P = uint32_t{1} << pool_bits;
-  const uint64_t pool_cap = std::max<uint64_t>(4096u, std::bit_ceil(global_peak * 3u + 1024u));
-  std::vector<GpuArena<W>> pool(stride + 1u);
-  for (std::size_t i = 0; i <= stride; ++i) {
+  const uint64_t pool_cap = std::max<uint64_t>(4096u, static_cast<uint64_t>(global_peak) * 2u + 4096u);
+  const uint64_t est_arena_bytes =
+      pool_cap * (uint64_t{16u} * W + 8u) + uint64_t{std::max<uint32_t>(pool_P, 64u)} * 8u;
+  const uint64_t budget_bytes =
+      static_cast<uint64_t>(std::max<std::size_t>(cfg.ad_memory_budget_mb, 1u)) * (1024ULL * 1024ULL);
+  const uint64_t max_arenas = budget_bytes / std::max<uint64_t>(est_arena_bytes, 1u);
+  const std::size_t max_win_by_mem =
+      (max_arenas >= 2u) ? static_cast<std::size_t>(max_arenas - 1u) : std::size_t{1u};
+  const std::size_t win_cap = std::clamp<std::size_t>(
+      max_win_by_mem, std::size_t{1u}, std::min<std::size_t>(stride, kMaxGpuSeg));
+
+  std::vector<GpuArena<W>> pool(win_cap + 1u);
+  for (std::size_t i = 0; i <= win_cap; ++i) {
     pool[i].allocate(rt.device, pool_cap, pool_P, true);
   }
   MetalSession<W> replay_sess(circuit.num_qubits, cfg);
@@ -1650,164 +1661,63 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
   replay_sess.num_buckets = pool_P;
   replay_sess.ensure_scratch_for_buckets(pool_P);
   id<MTLBuffer> shared_grad_buf =
-      [rt.device newBufferWithLength:(std::max<std::size_t>(1u, stride) * pool_P * sizeof(float))
+      [rt.device newBufferWithLength:(std::max<std::size_t>(1u, win_cap) * pool_P * sizeof(float))
                              options:MTLResourceStorageModeShared];
 
-  // Backward pass across segments (0 -> S-1).
-  for (std::size_t s = 0; s < segs.size(); ++s) {
-    const std::size_t lo = segs[s].lo;
-    const std::size_t hi = segs[s].hi;
-    const std::size_t seg_len = hi - lo;
-
-    // Small-front UMA shortcut: CPU FP32 VJP when peak < gpu_threshold.
-    if (seg_peaks[s] < cfg.gpu_threshold) {
-      std::vector<PauliSum<W, float>> seg_states(seg_len + 1u);
-      seg_states[seg_len] = std::move(ckpts[s]);
-      for (std::size_t g = hi; g > lo; --g) {
-        const std::size_t local = (g - 1u) - lo;
-        Circuit<W> one(circuit.num_qubits);
-        one.gates.push_back(circuit.gates[g - 1u]);
-        seg_states[local] = propagate_cpu_prefix(
-                                seg_states[local + 1u], one, trunc,
-                                std::numeric_limits<std::size_t>::max(), preserve_zeros)
-                                .observable;
-      }
-
-      // Align cur_adj to seg_states[0] via flat lookup.
-      auto align_adj = [&](const PauliSum<W, float>& target,
-                           const PauliSum<W, float>& adj_src) -> std::vector<float> {
-        std::vector<float> out(target.size(), 0.0f);
-        if (adj_src.empty() || target.empty()) return out;
-        const std::size_t cap = std::bit_ceil(std::max<std::size_t>(16u, adj_src.size() * 5u / 2u + 8u));
-        std::vector<int32_t> sl(cap, -1);
-        const std::size_t mask = cap - 1u;
-        for (std::size_t i = 0; i < adj_src.size(); ++i) {
-          std::size_t k = static_cast<std::size_t>(hash_word_cpu(adj_src.words()[i])) & mask;
-          while (sl[k] != -1) k = (k + 1u) & mask;
-          sl[k] = static_cast<int32_t>(i);
-        }
-        for (std::size_t i = 0; i < target.size(); ++i) {
-          std::size_t k = static_cast<std::size_t>(hash_word_cpu(target.words()[i])) & mask;
-          while (sl[k] != -1) {
-            const auto j = static_cast<std::size_t>(sl[k]);
-            if (adj_src.words()[j] == target.words()[i]) {
-              out[i] = adj_src.coeffs()[j];
-              break;
-            }
-            k = (k + 1u) & mask;
-          }
-        }
-        return out;
-      };
-
-      std::vector<float> adj_v = align_adj(seg_states[0], cur_adj);
-      for (std::size_t local = 0; local < seg_len; ++local) {
-        const std::size_t g = lo + local;
-        const auto& post = seg_states[local];
-        const auto& pre = seg_states[local + 1u];
-        const std::size_t cap = std::bit_ceil(std::max<std::size_t>(16u, post.size() * 5u / 2u + 8u));
-        std::vector<int32_t> sl(cap, -1);
-        const std::size_t mask = cap - 1u;
-        for (std::size_t j = 0; j < post.size(); ++j) {
-          std::size_t k = static_cast<std::size_t>(hash_word_cpu(post.words()[j])) & mask;
-          while (sl[k] != -1) k = (k + 1u) & mask;
-          sl[k] = static_cast<int32_t>(j);
-        }
-        auto find_post = [&](const PauliWord<W>& w) -> double {
-          if (post.empty()) return 0.0;
-          std::size_t k = static_cast<std::size_t>(hash_word_cpu(w)) & mask;
-          while (sl[k] != -1) {
-            const auto j = static_cast<std::size_t>(sl[k]);
-            if (post.words()[j] == w) return static_cast<double>(adj_v[j]);
-            k = (k + 1u) & mask;
-          }
-          return 0.0;
-        };
-
-        std::vector<float> next_adj(pre.size(), 0.0f);
-        const auto& gate = circuit.gates[g];
-        if (const auto* cg = std::get_if<CliffordGate>(&gate)) {
-          for (std::size_t i = 0; i < pre.size(); ++i) {
-            auto w = pre.words()[i];
-            const int8_t sign = apply_clifford(w, *cg);
-            next_adj[i] = static_cast<float>(static_cast<double>(sign) * find_post(w));
-          }
-        } else if (const auto* n1 = std::get_if<Noise1QDepol>(&gate)) {
-          for (std::size_t i = 0; i < pre.size(); ++i) {
-            next_adj[i] = static_cast<float>(n1->damping(pre.words()[i]) * find_post(pre.words()[i]));
-          }
-        } else if (const auto* n2 = std::get_if<Noise2QDepol>(&gate)) {
-          for (std::size_t i = 0; i < pre.size(); ++i) {
-            next_adj[i] = static_cast<float>(n2->damping(pre.words()[i]) * find_post(pre.words()[i]));
-          }
-        } else {
-          const auto& rot = std::get<PauliRotation<W>>(gate);
-          const double ct = std::cos(rot.theta), st = std::sin(rot.theta);
-          double grad_acc = 0.0;
-          for (std::size_t i = 0; i < pre.size(); ++i) {
-            const auto& p = pre.words()[i];
-            const auto br = heisenberg_rotation_branch(rot.generator, p);
-            const double ap = find_post(p);
-            if (br.sign == 0) {
-              next_adj[i] = static_cast<float>(ap);
-            } else {
-              const double aq = find_post(br.partner);
-              const double sgn = static_cast<double>(br.sign);
-              next_adj[i] = static_cast<float>(ct * ap + sgn * st * aq);
-              grad_acc += static_cast<double>(pre.coeffs()[i]) * (-st * ap + sgn * ct * aq);
-            }
-          }
-          res.grad_gates[static_cast<std::size_t>(rot_idx[g])] = grad_acc;
-        }
-        adj_v.swap(next_adj);
-      }
-
-      // Pack next boundary cur_adj from seg_states[seg_len] + adj_v.
-      std::vector<PauliWord<W>> nw;
-      std::vector<float> nc;
-      nw.reserve(seg_states[seg_len].size());
-      nc.reserve(seg_states[seg_len].size());
-      for (std::size_t i = 0; i < seg_states[seg_len].size(); ++i) {
-        if (adj_v[i] != 0.0f) {
-          nw.push_back(seg_states[seg_len].words()[i]);
-          nc.push_back(adj_v[i]);
-        }
-      }
-      cur_adj = PauliSum<W, float>::from_unique(std::move(nw), std::move(nc));
-      continue;
+  auto upload_into_arena = [&](GpuArena<W>& dst, const PauliSum<W, float>& src, const F2Hash& h) {
+    const uint32_t P = pool_P;
+    uint32_t* starts = dst.start_ptr();
+    uint32_t* lens = dst.len_ptr();
+    std::memset(lens, 0, P * sizeof(uint32_t));
+    std::vector<uint32_t> hashes(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+      const uint32_t b = h.hash(src.words()[i]);
+      hashes[i] = b;
+      ++lens[b];
     }
+    uint32_t acc = 0u;
+    for (uint32_t b = 0; b < P; ++b) {
+      starts[b] = acc;
+      acc += lens[b];
+    }
+    std::vector<uint32_t> cursors(starts, starts + P);
+    float* cp = dst.c_ptr();
+    for (std::size_t i = 0; i < src.size(); ++i) {
+      const uint32_t pos_i = cursors[hashes[i]]++;
+      dst.store_word(pos_i, src.words()[i]);
+      cp[pos_i] = src.coeffs()[i];
+    }
+  };
 
-    // Pooled batched GPU forward replay directly into pool[seg_len .. 0] (ZERO clones, ONE commit!).
+  auto download_arena = [&](const GpuArena<W>& a) -> PauliSum<W, float> {
+    const uint32_t P = pool_P;
+    const uint32_t* st = a.start_ptr();
+    const uint32_t* ln = a.len_ptr();
+    const float* cp = a.c_ptr();
+    std::size_t tot = 0u;
+    for (uint32_t b = 0; b < P; ++b) tot += ln[b];
+    std::vector<PauliWord<W>> ws;
+    std::vector<float> cs;
+    ws.reserve(tot);
+    cs.reserve(tot);
+    for (uint32_t b = 0; b < P; ++b) {
+      for (uint32_t i = 0; i < ln[b]; ++i) {
+        ws.push_back(a.load_word(st[b] + i));
+        cs.push_back(cp[st[b] + i]);
+      }
+    }
+    return PauliSum<W, float>::from_unique(std::move(ws), std::move(cs));
+  };
+
+  // Executes replay + backward VJP for a single GPU window [wlo, whi) with (whi - wlo) <= win_cap.
+  auto run_gpu_window = [&](std::size_t wlo, std::size_t whi, PauliSum<W, float> win_ckpt) {
+    const std::size_t wlen = whi - wlo;
     const uint32_t P = pool_P;
     replay_sess.f2 = F2Hash::random(circuit.num_qubits, pool_bits, cfg.hash_seed);
     replay_sess.num_buckets = P;
 
-    auto upload_into_arena = [&](GpuArena<W>& dst, const PauliSum<W, float>& src, const F2Hash& h) {
-      uint32_t* starts = dst.start_ptr();
-      uint32_t* lens = dst.len_ptr();
-      std::memset(lens, 0, P * sizeof(uint32_t));
-      std::vector<uint32_t> hashes(src.size());
-      for (std::size_t i = 0; i < src.size(); ++i) {
-        const uint32_t b = h.hash(src.words()[i]);
-        hashes[i] = b;
-        ++lens[b];
-      }
-      uint32_t acc = 0u;
-      for (uint32_t b = 0; b < P; ++b) {
-        starts[b] = acc;
-        acc += lens[b];
-      }
-      std::vector<uint32_t> cursors(starts, starts + P);
-      float* cp = dst.c_ptr();
-      for (std::size_t i = 0; i < src.size(); ++i) {
-        const uint32_t pos_i = cursors[hashes[i]]++;
-        dst.store_word(pos_i, src.words()[i]);
-        cp[pos_i] = src.coeffs()[i];
-      }
-    };
-
-    upload_into_arena(pool[seg_len], ckpts[s], replay_sess.f2);
-    std::vector<F2Hash> pre_hashes(seg_len);
+    upload_into_arena(pool[wlen], win_ckpt, replay_sess.f2);
+    std::vector<F2Hash> pre_hashes(wlen);
     bool batched_replay_ok = false;
 
     if (trunc.max_terms == 0) {
@@ -1817,12 +1727,12 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       @autoreleasepool {
         id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        for (std::size_t g = hi; g > lo; --g) {
-          const std::size_t local = (g - 1u) - lo;
+        for (std::size_t g = whi; g > wlo; --g) {
+          const std::size_t local = (g - 1u) - wlo;
           pre_hashes[local] = replay_sess.f2;
           replay_sess.encode_gate_pair(
               enc, circuit.gates[g - 1u], pool[local + 1u], pool[local], false,
-              static_cast<uint32_t>(hi - g), trunc, false, false);
+              static_cast<uint32_t>(whi - g), trunc, false, false);
         }
         [enc endEncoding];
         [cb commit];
@@ -1846,7 +1756,7 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       // Safe fallback for Tier-2 overflow or max_terms truncation inside replay.
       MetalSession<W> fallback_replay(circuit.num_qubits, cfg);
       fallback_replay.preserve_zeros = preserve_zeros;
-      fallback_replay.upload_with_hash(ckpts[s], replay_sess.f2);
+      fallback_replay.upload_with_hash(win_ckpt, replay_sess.f2);
       auto copy_compact = [&](const GpuArena<W>& src, GpuArena<W>& dst) {
         const uint32_t* sl = src.len_ptr();
         const uint32_t* ss = src.start_ptr();
@@ -1868,9 +1778,9 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
           acc += sl[b];
         }
       };
-      copy_compact(fallback_replay.arenas[fallback_replay.cur], pool[seg_len]);
-      for (std::size_t g = hi; g > lo; --g) {
-        const std::size_t local = (g - 1u) - lo;
+      copy_compact(fallback_replay.arenas[fallback_replay.cur], pool[wlen]);
+      for (std::size_t g = whi; g > wlo; --g) {
+        const std::size_t local = (g - 1u) - wlo;
         pre_hashes[local] = fallback_replay.f2;
         fallback_replay.execute_single_gate(circuit.gates[g - 1u], trunc, false);
         copy_compact(fallback_replay.arenas[fallback_replay.cur], pool[local]);
@@ -1881,7 +1791,7 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       res.stats.kernel_time_ms += fallback_replay.stats.kernel_time_ms;
       res.stats.cpu_fallback_pairs += fallback_replay.stats.cpu_fallback_pairs;
     }
-    ckpts[s].clear();
+    win_ckpt.clear();
 
     // Seed pool[0].adj_buf from cur_adj via per-bucket matching (using final replay_sess.f2).
     {
@@ -1922,10 +1832,10 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       }
     }
 
-    // Backward VJP across segment (local = 0 .. seg_len - 1) on Metal GPU (+ Tier-2 CPU fallback).
+    // Backward VJP across window (local = 0 .. wlen - 1) on Metal GPU (+ Tier-2 CPU fallback).
     bool any_overflow_in_seg = false;
     std::size_t seg_rot_count = 0;
-    for (std::size_t local = 0; local < seg_len; ++local) {
+    for (std::size_t local = 0; local < wlen; ++local) {
       const auto& post = pool[local];
       const auto& pre = pool[local + 1u];
       for (uint32_t b = 0; b < P; ++b) {
@@ -1936,11 +1846,11 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
           res.stats.total_output_terms += static_cast<uint64_t>(post.len_ptr()[b]);
         }
       }
-      if (std::holds_alternative<PauliRotation<W>>(circuit.gates[lo + local])) ++seg_rot_count;
+      if (std::holds_alternative<PauliRotation<W>>(circuit.gates[wlo + local])) ++seg_rot_count;
     }
 
     if (!any_overflow_in_seg) {
-      // Fast path: encode ALL seg_len backward VJP kernels into ONE single MTLCommandBuffer!
+      // Fast path: encode ALL wlen backward VJP kernels into ONE single MTLCommandBuffer!
       id<MTLBuffer> grad_buf = shared_grad_buf;
       std::vector<std::tuple<std::size_t, std::size_t, uint32_t>> rot_slices;
       rot_slices.reserve(seg_rot_count);
@@ -1949,8 +1859,8 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
         id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         std::size_t r_local = 0;
-        for (std::size_t local = 0; local < seg_len; ++local) {
-          const std::size_t g = lo + local;
+        for (std::size_t local = 0; local < wlen; ++local) {
+          const std::size_t g = wlo + local;
           const auto& post = pool[local];
           const auto& pre = pool[local + 1u];
           const auto& gate = circuit.gates[g];
@@ -2044,8 +1954,8 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
     } else {
       // Tier-2 overflow path: per-gate GPU + CPU UMA fallback on overflowing buckets/pairs.
       id<MTLBuffer> grad_buf = shared_grad_buf;
-      for (std::size_t local = 0; local < seg_len; ++local) {
-        const std::size_t g = lo + local;
+      for (std::size_t local = 0; local < wlen; ++local) {
+        const std::size_t g = wlo + local;
         const auto& post = pool[local];
         const auto& pre = pool[local + 1u];
         const auto& gate = circuit.gates[g];
@@ -2178,9 +2088,9 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       }
     }
 
-    // Export boundary adjoint from pool[seg_len] to cur_adj for segment s+1.
+    // Export boundary adjoint from pool[wlen] to cur_adj for next window/segment.
     {
-      const auto& top = pool[seg_len];
+      const auto& top = pool[wlen];
       const uint32_t* st = top.start_ptr();
       const uint32_t* ln = top.len_ptr();
       const float* ap = top.adj_ptr();
@@ -2196,6 +2106,219 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
         }
       }
       cur_adj = PauliSum<W, float>::from_unique(std::move(nw), std::move(nc));
+    }
+  };
+
+  // Backward pass across segments (0 -> S-1).
+  for (std::size_t s = 0; s < segs.size(); ++s) {
+    const std::size_t lo = segs[s].lo;
+    const std::size_t hi = segs[s].hi;
+    const std::size_t seg_len = hi - lo;
+
+    // Small-front UMA shortcut: CPU FP32 VJP when peak < gpu_threshold.
+    if (seg_peaks[s] < cfg.gpu_threshold) {
+      std::vector<PauliSum<W, float>> seg_states(seg_len + 1u);
+      seg_states[seg_len] = std::move(ckpts[s]);
+      for (std::size_t g = hi; g > lo; --g) {
+        const std::size_t local = (g - 1u) - lo;
+        Circuit<W> one(circuit.num_qubits);
+        one.gates.push_back(circuit.gates[g - 1u]);
+        seg_states[local] = propagate_cpu_prefix(
+                                seg_states[local + 1u], one, trunc,
+                                std::numeric_limits<std::size_t>::max(), preserve_zeros)
+                                .observable;
+      }
+
+      // Align cur_adj to seg_states[0] via flat lookup.
+      auto align_adj = [&](const PauliSum<W, float>& target,
+                           const PauliSum<W, float>& adj_src) -> std::vector<float> {
+        std::vector<float> out(target.size(), 0.0f);
+        if (adj_src.empty() || target.empty()) return out;
+        const std::size_t cap = std::bit_ceil(std::max<std::size_t>(16u, adj_src.size() * 5u / 2u + 8u));
+        std::vector<int32_t> sl(cap, -1);
+        const std::size_t mask = cap - 1u;
+        for (std::size_t i = 0; i < adj_src.size(); ++i) {
+          std::size_t k = static_cast<std::size_t>(hash_word_cpu(adj_src.words()[i])) & mask;
+          while (sl[k] != -1) k = (k + 1u) & mask;
+          sl[k] = static_cast<int32_t>(i);
+        }
+        for (std::size_t i = 0; i < target.size(); ++i) {
+          std::size_t k = static_cast<std::size_t>(hash_word_cpu(target.words()[i])) & mask;
+          while (sl[k] != -1) {
+            const auto j = static_cast<std::size_t>(sl[k]);
+            if (adj_src.words()[j] == target.words()[i]) {
+              out[i] = adj_src.coeffs()[j];
+              break;
+            }
+            k = (k + 1u) & mask;
+          }
+        }
+        return out;
+      };
+
+      std::vector<float> adj_v = align_adj(seg_states[0], cur_adj);
+      for (std::size_t local = 0; local < seg_len; ++local) {
+        const std::size_t g = lo + local;
+        const auto& post = seg_states[local];
+        const auto& pre = seg_states[local + 1u];
+        const std::size_t cap = std::bit_ceil(std::max<std::size_t>(16u, post.size() * 5u / 2u + 8u));
+        std::vector<int32_t> sl(cap, -1);
+        const std::size_t mask = cap - 1u;
+        for (std::size_t j = 0; j < post.size(); ++j) {
+          std::size_t k = static_cast<std::size_t>(hash_word_cpu(post.words()[j])) & mask;
+          while (sl[k] != -1) k = (k + 1u) & mask;
+          sl[k] = static_cast<int32_t>(j);
+        }
+        auto find_post = [&](const PauliWord<W>& w) -> double {
+          if (post.empty()) return 0.0;
+          std::size_t k = static_cast<std::size_t>(hash_word_cpu(w)) & mask;
+          while (sl[k] != -1) {
+            const auto j = static_cast<std::size_t>(sl[k]);
+            if (post.words()[j] == w) return static_cast<double>(adj_v[j]);
+            k = (k + 1u) & mask;
+          }
+          return 0.0;
+        };
+
+        std::vector<float> next_adj(pre.size(), 0.0f);
+        const auto& gate = circuit.gates[g];
+        if (const auto* cg = std::get_if<CliffordGate>(&gate)) {
+          for (std::size_t i = 0; i < pre.size(); ++i) {
+            auto w = pre.words()[i];
+            const int8_t sign = apply_clifford(w, *cg);
+            next_adj[i] = static_cast<float>(static_cast<double>(sign) * find_post(w));
+          }
+        } else if (const auto* n1 = std::get_if<Noise1QDepol>(&gate)) {
+          for (std::size_t i = 0; i < pre.size(); ++i) {
+            next_adj[i] = static_cast<float>(n1->damping(pre.words()[i]) * find_post(pre.words()[i]));
+          }
+        } else if (const auto* n2 = std::get_if<Noise2QDepol>(&gate)) {
+          for (std::size_t i = 0; i < pre.size(); ++i) {
+            next_adj[i] = static_cast<float>(n2->damping(pre.words()[i]) * find_post(pre.words()[i]));
+          }
+        } else {
+          const auto& rot = std::get<PauliRotation<W>>(gate);
+          const double ct = std::cos(rot.theta), st = std::sin(rot.theta);
+          double grad_acc = 0.0;
+          for (std::size_t i = 0; i < pre.size(); ++i) {
+            const auto& p = pre.words()[i];
+            const auto br = heisenberg_rotation_branch(rot.generator, p);
+            const double ap = find_post(p);
+            if (br.sign == 0) {
+              next_adj[i] = static_cast<float>(ap);
+            } else {
+              const double aq = find_post(br.partner);
+              const double sgn = static_cast<double>(br.sign);
+              next_adj[i] = static_cast<float>(ct * ap + sgn * st * aq);
+              grad_acc += static_cast<double>(pre.coeffs()[i]) * (-st * ap + sgn * ct * aq);
+            }
+          }
+          res.grad_gates[static_cast<std::size_t>(rot_idx[g])] = grad_acc;
+        }
+        adj_v.swap(next_adj);
+      }
+
+      // Pack next boundary cur_adj from seg_states[seg_len] + adj_v.
+      std::vector<PauliWord<W>> nw;
+      std::vector<float> nc;
+      nw.reserve(seg_states[seg_len].size());
+      nc.reserve(seg_states[seg_len].size());
+      for (std::size_t i = 0; i < seg_states[seg_len].size(); ++i) {
+        if (adj_v[i] != 0.0f) {
+          nw.push_back(seg_states[seg_len].words()[i]);
+          nc.push_back(adj_v[i]);
+        }
+      }
+      cur_adj = PauliSum<W, float>::from_unique(std::move(nw), std::move(nc));
+      continue;
+    }
+
+    if (seg_len <= win_cap) {
+      run_gpu_window(lo, hi, std::move(ckpts[s]));
+      continue;
+    }
+
+    // Memory-budgeted two-level sub-windowing: partition [lo, hi) into sub-windows of size <= win_cap,
+    // generate compact CPU sub-checkpoints reusing pool[0]/pool[1] (zero extra GPU allocs on fast path),
+    // then replay + VJP each sub-window within the bounded pool.
+    std::vector<Segment> sub_segs;
+    for (std::size_t slo = lo; slo < hi; slo += win_cap) {
+      sub_segs.push_back(Segment{slo, std::min(hi, slo + win_cap)});
+    }
+    const std::size_t n_sub = sub_segs.size();
+    std::vector<PauliSum<W, float>> sub_ckpts(n_sub);
+    sub_ckpts[n_sub - 1u] = std::move(ckpts[s]);
+
+    bool in_pool = false;
+    int cur_p = 0;
+    for (std::size_t sub_rev = n_sub; sub_rev > 1u; --sub_rev) {
+      const std::size_t sub = sub_rev - 1u;
+      const std::size_t slo = sub_segs[sub].lo;
+      const std::size_t shi = sub_segs[sub].hi;
+      if (sub_ckpts[sub].empty()) {
+        sub_ckpts[sub - 1u].clear();
+        in_pool = false;
+        continue;
+      }
+
+      bool sub_ok = false;
+      if (trunc.max_terms == 0) {
+        if (!in_pool) {
+          replay_sess.f2 = F2Hash::random(circuit.num_qubits, pool_bits, cfg.hash_seed);
+          replay_sess.num_buckets = pool_P;
+          cur_p = 0;
+          upload_into_arena(pool[cur_p], sub_ckpts[sub], replay_sess.f2);
+        }
+        std::memset(replay_sess.status_ptr(), 0, sizeof(StatusFlags));
+        std::memset(replay_sess.telem_ptr(), 0, pool_P * sizeof(BucketTelemetry));
+        @autoreleasepool {
+          id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+          id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+          uint32_t g_local = 0u;
+          for (std::size_t g = shi; g > slo; --g) {
+            const int nxt_p = 1 - cur_p;
+            replay_sess.encode_gate_pair(
+                enc, circuit.gates[g - 1u], pool[cur_p], pool[nxt_p], false,
+                g_local++, trunc, false, false);
+            cur_p = nxt_p;
+          }
+          [enc endEncoding];
+          [cb commit];
+          [cb waitUntilCompleted];
+          const double t0 = [cb GPUStartTime], t1 = [cb GPUEndTime];
+          if (t1 > t0) res.stats.kernel_time_ms += (t1 - t0) * 1000.0;
+        }
+        if (replay_sess.status_ptr()->abort_flag == 0u) {
+          sub_ok = true;
+          in_pool = true;
+          const BucketTelemetry* tp = replay_sess.telem_ptr();
+          for (uint32_t b = 0; b < pool_P; ++b) {
+            res.stats.total_input_terms += static_cast<uint64_t>(tp[b].in_terms);
+            res.stats.total_output_terms += static_cast<uint64_t>(tp[b].out_terms);
+          }
+          sub_ckpts[sub - 1u] = download_arena(pool[cur_p]);
+        } else {
+          in_pool = false;
+        }
+      }
+
+      if (!sub_ok) {
+        in_pool = false;
+        MetalSession<W> fallback_sub(circuit.num_qubits, cfg);
+        fallback_sub.preserve_zeros = preserve_zeros;
+        const uint32_t fb_bits = choose_initial_bits<W>(circuit.num_qubits, sub_ckpts[sub].size(), cfg);
+        fallback_sub.upload_from_cpu(sub_ckpts[sub], fb_bits);
+        fallback_sub.execute_range_batched(circuit.gates, shi, slo, trunc);
+        sub_ckpts[sub - 1u] = fallback_sub.download_to_cpu();
+        res.stats.total_input_terms += fallback_sub.stats.total_input_terms;
+        res.stats.total_output_terms += fallback_sub.stats.total_output_terms;
+        res.stats.kernel_time_ms += fallback_sub.stats.kernel_time_ms;
+        res.stats.cpu_fallback_pairs += fallback_sub.stats.cpu_fallback_pairs;
+      }
+    }
+
+    for (std::size_t sub = 0; sub < n_sub; ++sub) {
+      run_gpu_window(sub_segs[sub].lo, sub_segs[sub].hi, std::move(sub_ckpts[sub]));
     }
   }
 
