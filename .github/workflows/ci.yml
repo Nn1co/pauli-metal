@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos-apple-silicon:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode and Metal toolchain
+        run: |
+          xcodebuild -version
+          xcrun -sdk macosx metal --version
+
+      - name: Configure and build C++20 + Metal shaders (Release, -Werror)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Run CTest suite
+        run: ctest --test-dir build --output-on-failure -V
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and install Python wheel
+        run: |
+          python -m pip install --upgrade pip scikit-build-core nanobind numpy pytest
+          python -m pip install --no-build-isolation .
+
+      - name: Run Python pytest suite against installed wheel
+        working-directory: ${{ runner.temp }}
+        run: pytest "${{ github.workspace }}/tests/test_python.py" -v
