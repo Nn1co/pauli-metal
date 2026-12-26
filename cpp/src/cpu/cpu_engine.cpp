@@ -139,8 +139,9 @@ template <std::size_t W, typename Scalar>
 inline bool keep_term(const PauliWord<W>& w,
                       Scalar c,
                       const TruncationConfig& trunc,
-                      InternalStats& stats) noexcept {
-  if (c == Scalar{0}) {
+                      InternalStats& stats,
+                      bool preserve_zeros = false) noexcept {
+  if (!preserve_zeros && c == Scalar{0}) {
     return false;
   }
   if (trunc.max_weight > 0 && w.weight() > trunc.max_weight) {
@@ -179,7 +180,8 @@ void apply_gate_step(const std::vector<PauliWord<W>>& in_w,
                      std::vector<PauliWord<W>>& out_w,
                      std::vector<Scalar>& out_c,
                      RotationScratch<W, Scalar>& scratch,
-                     InternalStats& stats) {
+                     InternalStats& stats,
+                     bool preserve_zeros = false) {
   out_w.clear();
   out_c.clear();
 
@@ -190,7 +192,7 @@ void apply_gate_step(const std::vector<PauliWord<W>>& in_w,
       PauliWord<W> w = in_w[i];
       const int8_t s = apply_clifford(w, *cg);
       const Scalar c = static_cast<Scalar>(s) * in_c[i];
-      if (keep_term(w, c, trunc, stats)) {
+      if (keep_term(w, c, trunc, stats, preserve_zeros)) {
         out_w.push_back(w);
         out_c.push_back(c);
       }
@@ -205,7 +207,7 @@ void apply_gate_step(const std::vector<PauliWord<W>>& in_w,
     out_c.reserve(in_c.size());
     for (std::size_t i = 0; i < in_w.size(); ++i) {
       const Scalar c = static_cast<Scalar>(static_cast<double>(in_c[i]) * n1->damping(in_w[i]));
-      if (keep_term(in_w[i], c, trunc, stats)) {
+      if (keep_term(in_w[i], c, trunc, stats, preserve_zeros)) {
         out_w.push_back(in_w[i]);
         out_c.push_back(c);
       }
@@ -220,7 +222,7 @@ void apply_gate_step(const std::vector<PauliWord<W>>& in_w,
     out_c.reserve(in_c.size());
     for (std::size_t i = 0; i < in_w.size(); ++i) {
       const Scalar c = static_cast<Scalar>(static_cast<double>(in_c[i]) * n2->damping(in_w[i]));
-      if (keep_term(in_w[i], c, trunc, stats)) {
+      if (keep_term(in_w[i], c, trunc, stats, preserve_zeros)) {
         out_w.push_back(in_w[i]);
         out_c.push_back(c);
       }
@@ -245,7 +247,7 @@ void apply_gate_step(const std::vector<PauliWord<W>>& in_w,
     const PauliWord<W>& p = in_w[i];
     const Scalar c = in_c[i];
     if (p.commutes_with(g)) {
-      if (keep_term(p, c, trunc, stats)) {
+      if (keep_term(p, c, trunc, stats, preserve_zeros)) {
         out_w.push_back(p);
         out_c.push_back(c);
       }
@@ -289,11 +291,11 @@ void apply_gate_step(const std::vector<PauliWord<W>>& in_w,
     const double s = static_cast<double>(br.sign);
     const Scalar new_lo = static_cast<Scalar>(ct * a_lo - s * st * a_hi);
     const Scalar new_hi = static_cast<Scalar>(s * st * a_lo + ct * a_hi);
-    if (keep_term(lo, new_lo, trunc, stats)) {
+    if (keep_term(lo, new_lo, trunc, stats, preserve_zeros)) {
       out_w.push_back(lo);
       out_c.push_back(new_lo);
     }
-    if (keep_term(br.partner, new_hi, trunc, stats)) {
+    if (keep_term(br.partner, new_hi, trunc, stats, preserve_zeros)) {
       out_w.push_back(br.partner);
       out_c.push_back(new_hi);
     }
@@ -561,6 +563,10 @@ template <std::size_t W, typename Scalar>
     segs.push_back(Segment{lo, std::min(L, lo + stride)});
   }
 
+  // Preserve exact-zero active terms during untruncated Checkpointed AD so destructive
+  // cancellations (e.g. cos(pi/4) - sin(pi/4) == 0) retain terminal & mid-circuit adjoint support.
+  const bool preserve_zeros = (trunc.min_abs_coeff == 0.0 && trunc.max_terms == 0);
+
   // Forward pass (last segment -> first segment), saving checkpoint at each segment's hi boundary.
   std::vector<PauliSum<W, Scalar>> ckpts(segs.size());
   std::vector<PauliWord<W>> cur_w = obs.words();
@@ -575,7 +581,7 @@ template <std::size_t W, typename Scalar>
     const std::size_t s = s_rev - 1u;
     ckpts[s] = PauliSum<W, Scalar>::from_unique(cur_w, cur_c);
     for (std::size_t g = segs[s].hi; g > segs[s].lo; --g) {
-      apply_gate_step(cur_w, cur_c, circuit.gates[g - 1u], trunc, nxt_w, nxt_c, scratch, stats);
+      apply_gate_step(cur_w, cur_c, circuit.gates[g - 1u], trunc, nxt_w, nxt_c, scratch, stats, preserve_zeros);
       cur_w.swap(nxt_w);
       cur_c.swap(nxt_c);
     }
@@ -617,7 +623,8 @@ template <std::size_t W, typename Scalar>
                       seg_w[local],
                       seg_c[local],
                       scratch,
-                      replay_stats);
+                      replay_stats,
+                      preserve_zeros);
     }
     assert(seg_w[0].size() == adj.size());
 
@@ -766,7 +773,8 @@ template <std::size_t W, typename Scalar>
 CpuPrefixResult<W, Scalar> propagate_cpu_prefix(const PauliSum<W, Scalar>& obs,
                                                 const Circuit<W>& circuit,
                                                 const TruncationConfig& trunc,
-                                                std::size_t stop_threshold) {
+                                                std::size_t stop_threshold,
+                                                bool preserve_zeros) {
   validate_truncation(trunc);
   std::vector<PauliWord<W>> cur_w = obs.words();
   std::vector<Scalar> cur_c = obs.coeffs();
@@ -778,7 +786,7 @@ CpuPrefixResult<W, Scalar> propagate_cpu_prefix(const PauliSum<W, Scalar>& obs,
 
   std::size_t rev = circuit.gates.size();
   while (rev > 0 && cur_w.size() < stop_threshold && !cur_w.empty()) {
-    apply_gate_step(cur_w, cur_c, circuit.gates[rev - 1u], trunc, nxt_w, nxt_c, scratch, stats);
+    apply_gate_step(cur_w, cur_c, circuit.gates[rev - 1u], trunc, nxt_w, nxt_c, scratch, stats, preserve_zeros);
     cur_w.swap(nxt_w);
     cur_c.swap(nxt_c);
     --rev;
@@ -945,9 +953,9 @@ template PropagateResult<2, double> propagate(const PauliSum<2, double>&, const 
 template PropagateResult<4, float> propagate(const PauliSum<4, float>&, const Circuit<4>&, const TruncationConfig&, InitialState);
 template PropagateResult<4, double> propagate(const PauliSum<4, double>&, const Circuit<4>&, const TruncationConfig&, InitialState);
 
-template CpuPrefixResult<1, float> propagate_cpu_prefix(const PauliSum<1, float>&, const Circuit<1>&, const TruncationConfig&, std::size_t);
-template CpuPrefixResult<2, float> propagate_cpu_prefix(const PauliSum<2, float>&, const Circuit<2>&, const TruncationConfig&, std::size_t);
-template CpuPrefixResult<4, float> propagate_cpu_prefix(const PauliSum<4, float>&, const Circuit<4>&, const TruncationConfig&, std::size_t);
+template CpuPrefixResult<1, float> propagate_cpu_prefix(const PauliSum<1, float>&, const Circuit<1>&, const TruncationConfig&, std::size_t, bool);
+template CpuPrefixResult<2, float> propagate_cpu_prefix(const PauliSum<2, float>&, const Circuit<2>&, const TruncationConfig&, std::size_t, bool);
+template CpuPrefixResult<4, float> propagate_cpu_prefix(const PauliSum<4, float>&, const Circuit<4>&, const TruncationConfig&, std::size_t, bool);
 
 template GradResult propagate_with_grad(const PauliSum<1, float>&, const Circuit<1>&, const TruncationConfig&, InitialState, GradMode, std::size_t);
 template GradResult propagate_with_grad(const PauliSum<1, double>&, const Circuit<1>&, const TruncationConfig&, InitialState, GradMode, std::size_t);

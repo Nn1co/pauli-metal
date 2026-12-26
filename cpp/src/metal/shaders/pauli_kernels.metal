@@ -37,6 +37,8 @@ struct CliffordParams {
   float min_abs_coeff;
   uint in_place;     // 1 = mutate src in place, 0 = copy src -> dst (preserves batch snapshot)
   uint gate_idx;
+  uint preserve_zeros;
+  uint pad;
 };
 
 struct BucketTelemetry {
@@ -57,6 +59,7 @@ struct NoiseParams {
   uint in_place;
   uint gate_idx;
   uint max_weight;
+  uint preserve_zeros;
 };
 
 struct ScanParams {
@@ -86,7 +89,7 @@ struct RotateParams {
   ulong in_cap;
   ulong out_cap;
   uint gate_idx;
-  uint pad;
+  uint preserve_zeros;
 };
 
 struct SplitParams {
@@ -480,7 +483,7 @@ kernel void clifford_kernel(device const uint* in_x           [[buffer(0)]],
       load_word<L32>(in_x, in_z, p.in_cap, start + i, wx, wz);
       float s = apply_clifford_word<L32>(wx, wz, p.type, p.q0, p.q1);
       c = s * in_c[start + i];
-      if (c != 0.0f) {
+      if (c != 0.0f || p.preserve_zeros != 0u) {
         bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(wx, wz) > p.max_weight);
         bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(c) < p.min_abs_coeff);
         if (drop_w || drop_c) {
@@ -590,7 +593,7 @@ kernel void noise_depol_kernel(device const uint* in_x           [[buffer(0)]],
         active = active || (((wx[l1] | wz[l1]) & m1) != 0u);
       }
       c = active ? (in_c[start + i] * p.damping) : in_c[start + i];
-      if (c != 0.0f) {
+      if (c != 0.0f || p.preserve_zeros != 0u) {
         bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(wx, wz) > p.max_weight);
         bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(c) < p.min_abs_coeff);
         if (drop_w || drop_c) {
@@ -730,7 +733,7 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
     float c = in_c[src_idx];
 
     if (commutes_with<L32>(gx, gz, wx, wz)) {
-      if (c != 0.0f) {
+      if (c != 0.0f || p.preserve_zeros != 0u) {
         bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(wx, wz) > p.max_weight);
         bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(c) < p.min_abs_coeff);
         if (drop_w || drop_c) {
@@ -818,7 +821,7 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
     float new_lo = p.ct * a_lo - s * p.st * a_hi;
     float new_hi = s * p.st * a_lo + p.ct * a_hi;
 
-    if (new_lo != 0.0f) {
+    if (new_lo != 0.0f || p.preserve_zeros != 0u) {
       bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(kx, kz) > p.max_weight);
       bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(new_lo) < p.min_abs_coeff);
       if (drop_w || drop_c) {
@@ -830,7 +833,7 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
         out_c[os0 + pos] = new_lo;
       }
     }
-    if (new_hi != 0.0f) {
+    if (new_hi != 0.0f || p.preserve_zeros != 0u) {
       bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(qx, qz) > p.max_weight);
       bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(new_hi) < p.min_abs_coeff);
       if (drop_w || drop_c) {
@@ -932,7 +935,7 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
     float c = in_c[s0 + local_id];
 
     if (commutes_with<L32>(gx, gz, wx, wz)) {
-      if (c != 0.0f) {
+      if (c != 0.0f || p.preserve_zeros != 0u) {
         bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(wx, wz) > p.max_weight);
         bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(c) < p.min_abs_coeff);
         if (drop_w || drop_c) {
@@ -1019,7 +1022,7 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
     float new_lo = p.ct * a_lo - s * p.st * a_hi;
     float new_hi = s * p.st * a_lo + p.ct * a_hi;
 
-    if (new_lo != 0.0f) {
+    if (new_lo != 0.0f || p.preserve_zeros != 0u) {
       bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(kx, kz) > p.max_weight);
       bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(new_lo) < p.min_abs_coeff);
       if (drop_w || drop_c) {
@@ -1031,7 +1034,7 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
         out_c[os0 + pos] = new_lo;
       }
     }
-    if (new_hi != 0.0f) {
+    if (new_hi != 0.0f || p.preserve_zeros != 0u) {
       bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(hx, hz) > p.max_weight);
       bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(new_hi) < p.min_abs_coeff);
       if (drop_w || drop_c) {

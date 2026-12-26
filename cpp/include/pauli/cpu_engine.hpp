@@ -133,7 +133,8 @@ template <std::size_t W, typename Scalar>
     const PauliSum<W, Scalar>& obs,
     const Circuit<W>& circuit,
     const TruncationConfig& trunc,
-    std::size_t stop_threshold);
+    std::size_t stop_threshold,
+    bool preserve_zeros = false);
 template <std::size_t W, typename Scalar>
 [[nodiscard]] PropagateResult<W, Scalar> propagate(
     const PauliSum<W, Scalar>& obs,
@@ -190,9 +191,9 @@ extern template PropagateResult<2, double> propagate(const PauliSum<2, double>&,
 extern template PropagateResult<4, float> propagate(const PauliSum<4, float>&, const Circuit<4>&, const TruncationConfig&, InitialState);
 extern template PropagateResult<4, double> propagate(const PauliSum<4, double>&, const Circuit<4>&, const TruncationConfig&, InitialState);
 
-extern template CpuPrefixResult<1, float> propagate_cpu_prefix(const PauliSum<1, float>&, const Circuit<1>&, const TruncationConfig&, std::size_t);
-extern template CpuPrefixResult<2, float> propagate_cpu_prefix(const PauliSum<2, float>&, const Circuit<2>&, const TruncationConfig&, std::size_t);
-extern template CpuPrefixResult<4, float> propagate_cpu_prefix(const PauliSum<4, float>&, const Circuit<4>&, const TruncationConfig&, std::size_t);
+extern template CpuPrefixResult<1, float> propagate_cpu_prefix(const PauliSum<1, float>&, const Circuit<1>&, const TruncationConfig&, std::size_t, bool);
+extern template CpuPrefixResult<2, float> propagate_cpu_prefix(const PauliSum<2, float>&, const Circuit<2>&, const TruncationConfig&, std::size_t, bool);
+extern template CpuPrefixResult<4, float> propagate_cpu_prefix(const PauliSum<4, float>&, const Circuit<4>&, const TruncationConfig&, std::size_t, bool);
 
 extern template GradResult propagate_with_grad(const PauliSum<1, float>&, const Circuit<1>&, const TruncationConfig&, InitialState, GradMode, std::size_t);
 extern template GradResult propagate_with_grad(const PauliSum<1, double>&, const Circuit<1>&, const TruncationConfig&, InitialState, GradMode, std::size_t);

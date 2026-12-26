@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
@@ -50,6 +51,8 @@ struct CliffordParams {
   float min_abs_coeff;
   uint32_t in_place;
   uint32_t gate_idx;
+  uint32_t preserve_zeros;
+  uint32_t pad;
 };
 
 struct BucketTelemetry {
@@ -70,6 +73,7 @@ struct NoiseParams {
   uint32_t in_place;
   uint32_t gate_idx;
   uint32_t max_weight;
+  uint32_t preserve_zeros;
 };
 
 struct ScanParams {
@@ -99,7 +103,7 @@ struct RotateParams {
   uint64_t in_cap;
   uint64_t out_cap;
   uint32_t gate_idx;
-  uint32_t pad;
+  uint32_t preserve_zeros;
 };
 
 struct SplitParams {
@@ -435,6 +439,7 @@ struct MetalSession {
   uint32_t scratch_bcap = 0;
 
   double truncated_l2_sq = 0.0;
+  bool preserve_zeros = false;
   PropagationStats stats{};
 
   MetalSession(uint32_t n_qubits, const MetalConfig& c)
@@ -773,7 +778,7 @@ struct MetalSession {
     const std::size_t mask = cap - 1u;
 
     auto keep_and_emit = [&](const PauliWord<W>& w, float c, bool to_b1) {
-      if (c == 0.0f) return;
+      if (!preserve_zeros && c == 0.0f) return;
       if ((trunc.max_weight > 0 && w.weight() > trunc.max_weight) ||
           (trunc.min_abs_coeff > 0.0 && std::abs(static_cast<double>(c)) < trunc.min_abs_coeff)) {
         ++stats.num_dropped_terms;
@@ -919,6 +924,7 @@ struct MetalSession {
       cp.min_abs_coeff = static_cast<float>(trunc.min_abs_coeff);
       cp.in_place = in_place ? 1u : 0u;
       cp.gate_idx = gate_idx_in_batch;
+      cp.preserve_zeros = preserve_zeros ? 1u : 0u;
 
       [enc setComputePipelineState:pso.clifford];
       [enc setBuffer:src.x_buf offset:0 atIndex:0];
@@ -952,6 +958,7 @@ struct MetalSession {
       np.in_place = in_place ? 1u : 0u;
       np.gate_idx = gate_idx_in_batch;
       np.max_weight = trunc.max_weight;
+      np.preserve_zeros = preserve_zeros ? 1u : 0u;
 
       [enc setComputePipelineState:pso.noise_1q];
       [enc setBuffer:src.x_buf offset:0 atIndex:0];
@@ -984,6 +991,7 @@ struct MetalSession {
       np.in_place = in_place ? 1u : 0u;
       np.gate_idx = gate_idx_in_batch;
       np.max_weight = trunc.max_weight;
+      np.preserve_zeros = preserve_zeros ? 1u : 0u;
 
       [enc setComputePipelineState:pso.noise_2q];
       [enc setBuffer:src.x_buf offset:0 atIndex:0];
@@ -1065,6 +1073,7 @@ struct MetalSession {
     rp.in_cap = src.cap;
     rp.out_cap = dst.cap;
     rp.gate_idx = gate_idx_in_batch;
+    rp.preserve_zeros = preserve_zeros ? 1u : 0u;
 
     if (delta == 0u) {
       [enc setComputePipelineState:pso.rotate_merge_delta0];
@@ -1539,6 +1548,10 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
     segs.push_back(Segment{lo, std::min(L, lo + stride)});
   }
 
+  // Preserve exact-zero active terms during untruncated Checkpointed AD so destructive
+  // cancellations (e.g. cos(pi/4) - sin(pi/4) == 0) retain terminal & mid-circuit adjoint support.
+  const bool preserve_zeros = (trunc.min_abs_coeff == 0.0 && trunc.max_terms == 0);
+
   // Forward pass across segments (last -> first) using ONE persistent MetalSession once on GPU.
   std::vector<PauliSum<W, float>> ckpts(segs.size());
   std::vector<std::size_t> seg_peaks(segs.size(), 0u);
@@ -1555,7 +1568,7 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       Circuit<W> seg_c(circuit.num_qubits);
       seg_c.gates.assign(circuit.gates.begin() + static_cast<std::ptrdiff_t>(segs[s].lo),
                          circuit.gates.begin() + static_cast<std::ptrdiff_t>(segs[s].hi));
-      auto pref = propagate_cpu_prefix(cur_state, seg_c, trunc, cfg.gpu_threshold);
+      auto pref = propagate_cpu_prefix(cur_state, seg_c, trunc, cfg.gpu_threshold, preserve_zeros);
       seg_peaks[s] = pref.stats.peak_terms;
       res.stats.peak_terms = std::max(res.stats.peak_terms, pref.stats.peak_terms);
       res.stats.num_dropped_terms += pref.stats.num_dropped_terms;
@@ -1565,6 +1578,7 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
       if (pref.remaining_gates > 0 && !cur_state.empty()) {
         on_gpu = true;
         fwd_gpu = std::make_unique<MetalSession<W>>(circuit.num_qubits, cfg);
+        fwd_gpu->preserve_zeros = preserve_zeros;
         const uint32_t init_bits = choose_initial_bits<W>(circuit.num_qubits, cur_state.size(), cfg);
         fwd_gpu->upload_from_cpu(cur_state, init_bits);
         fwd_gpu->stats.peak_terms = cur_state.size();
@@ -1632,6 +1646,7 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
     pool[i].allocate(rt.device, pool_cap, pool_P, true);
   }
   MetalSession<W> replay_sess(circuit.num_qubits, cfg);
+  replay_sess.preserve_zeros = preserve_zeros;
   replay_sess.num_buckets = pool_P;
   replay_sess.ensure_scratch_for_buckets(pool_P);
   id<MTLBuffer> shared_grad_buf =
@@ -1652,7 +1667,10 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
         const std::size_t local = (g - 1u) - lo;
         Circuit<W> one(circuit.num_qubits);
         one.gates.push_back(circuit.gates[g - 1u]);
-        seg_states[local] = propagate(seg_states[local + 1u], one, trunc, init_state).observable;
+        seg_states[local] = propagate_cpu_prefix(
+                                seg_states[local + 1u], one, trunc,
+                                std::numeric_limits<std::size_t>::max(), preserve_zeros)
+                                .observable;
       }
 
       // Align cur_adj to seg_states[0] via flat lookup.
@@ -1827,6 +1845,7 @@ GradResult propagate_with_grad_metal(const PauliSum<W, float>& obs,
     if (!batched_replay_ok) {
       // Safe fallback for Tier-2 overflow or max_terms truncation inside replay.
       MetalSession<W> fallback_replay(circuit.num_qubits, cfg);
+      fallback_replay.preserve_zeros = preserve_zeros;
       fallback_replay.upload_with_hash(ckpts[s], replay_sess.f2);
       auto copy_compact = [&](const GpuArena<W>& src, GpuArena<W>& dst) {
         const uint32_t* sl = src.len_ptr();

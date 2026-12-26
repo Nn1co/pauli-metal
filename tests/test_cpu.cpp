@@ -484,6 +484,56 @@ void test_ad_gradients() {
     for (std::size_t i = 8; i < 16; ++i) sum_cd += ck.grad_gates[i];
     CHECK(std::abs(ck.grad_params[2] - sum_cd) < 1e-13);
   }
+
+  // 5. Destructive exact-zero cancellations in untruncated Checkpointed AD (CPU FP64 & FP32):
+  //    (a) 1Q O = Y + Z, |0>, R_X(pi/4) -> f = 0, df/dtheta = -sqrt(2)
+  //    (b) Bit-exact FP64 cancellation: O = cos(0.5) Y + sin(0.5) Z, |0>, R_X(0.5) -> c_Z === 0.0, grad = -1.0
+  //    (c) Multi-gate mid-circuit cancellation: O = 0.6 Y + 0.8 Z, |0>, gate0=R_Y(0.37), gate1=R_X(atan2(0.8, 0.6))
+  {
+    const double pi4 = std::acos(-1.0) / 4.0;
+    pauli::PauliSum<1, double> oy_z_d;
+    oy_z_d.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 1.0);
+    oy_z_d.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), 1.0);
+    pauli::PauliSum<1, float> oy_z_f;
+    oy_z_f.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 1.0f);
+    oy_z_f.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), 1.0f);
+
+    pauli::Circuit<1> c_pi4(1);
+    c_pi4.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::X), pi4, 0);
+    const auto g_d = pauli::propagate_with_grad(
+        oy_z_d, c_pi4, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, pauli::GradMode::Checkpointed);
+    const auto g_f = pauli::propagate_with_grad(
+        oy_z_f, c_pi4, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, pauli::GradMode::Checkpointed);
+    CHECK(std::abs(g_d.grad_gates[0] + std::sqrt(2.0)) < 1e-12);
+    CHECK(std::abs(g_f.grad_gates[0] + std::sqrt(2.0)) < 1e-5);
+
+    // Bit-exact IEEE-754 cancellation in FP64: c_Z = cos(0.5)*sin(0.5) - sin(0.5)*cos(0.5) === 0.0!
+    const double t05 = 0.5;
+    pauli::PauliSum<1, double> o_exact0;
+    o_exact0.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), std::cos(t05));
+    o_exact0.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), std::sin(t05));
+    pauli::Circuit<1> c05(1);
+    c05.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::X), t05, 0);
+    const auto g05 = pauli::propagate_with_grad(
+        o_exact0, c05, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, pauli::GradMode::Checkpointed);
+    CHECK(std::abs(g05.expectation) < 1e-15);
+    CHECK(std::abs(g05.grad_gates[0] + 1.0) < 1e-12);
+
+    // Multi-gate mid-circuit cancellation: gate 0 = R_Y(0.37), gate 1 = R_X(atan2(0.8, 0.6))
+    // Heisenberg applies R_X first (cancelling Z to exact 0.0), then R_Y(0.37).
+    pauli::PauliSum<1, double> o_mid;
+    o_mid.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 0.6);
+    o_mid.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), 0.8);
+    pauli::Circuit<1> c_mid(1);
+    c_mid.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 0.37, 0);
+    c_mid.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::X), std::atan2(0.8, 0.6), 1);
+    const auto fd_mid = central_fd(o_mid, c_mid, pauli::TruncationConfig::exact(), pauli::InitialState::Zero);
+    const auto g_mid = pauli::propagate_with_grad(
+        o_mid, c_mid, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, pauli::GradMode::Checkpointed, 1);
+    CHECK(std::abs(g_mid.grad_gates[0] - fd_mid[0]) < 1e-8);
+    CHECK(std::abs(g_mid.grad_gates[1] - fd_mid[1]) < 1e-8);
+    CHECK(std::abs(g_mid.grad_gates[1] + std::cos(0.37)) < 1e-12);
+  }
 }
 
 void test_156q_smoke() {

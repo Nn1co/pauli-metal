@@ -412,6 +412,73 @@ void test_p2_hardening_and_telemetry() {
   }
 }
 
+// Regression tests for exact-zero cancellation preservation in untruncated Metal Checkpointed AD.
+void test_ad_exact_zero_cancellation() {
+  const double pi4 = std::acos(-1.0) / 4.0;
+  const double neg_sqrt2 = -std::sqrt(2.0);
+
+  // 1. 1Q O = Y + Z, |0>, R_X(pi/4), forced GPU (gpu_threshold=0): c_Z == 0.0f, grad == -sqrt(2).
+  {
+    pauli::PauliSum<1, float> obs;
+    obs.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 1.0f);
+    obs.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), 1.0f);
+    pauli::Circuit<1> c(1);
+    c.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::X), pi4, 0);
+
+    pauli::MetalConfig cfg{};
+    cfg.gpu_threshold = 0;
+    const auto g_gpu = pauli::propagate_with_grad_metal(
+        obs, c, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, 0, cfg);
+    CHECK(g_gpu.stats.gpu_gates == 1u);
+    CHECK(std::abs(g_gpu.expectation) < 1e-6);
+    CHECK(std::abs(g_gpu.grad_gates[0] - neg_sqrt2) < 1e-5);
+  }
+
+  // 2. 14Q 8,192-term repro (O = Y_0 + Z_0 + 8190 commuting X strings, default gpu_threshold=8192).
+  {
+    pauli::PauliSum<1, float> obs;
+    obs.reserve(8192);
+    obs.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 1.0f);
+    obs.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), 1.0f);
+    for (uint32_t mask = 1u; mask < 8191u; ++mask) {
+      pauli::Pauli64 w{};
+      w.x[0] = static_cast<uint64_t>(mask) << 1u;
+      obs.add_term(w, 1.0f);
+    }
+    CHECK(obs.size() == 8192u);
+    pauli::Circuit<1> c(14);
+    c.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::X), pi4, 0);
+
+    pauli::MetalConfig cfg{};  // Default gpu_threshold = 8192!
+    const auto g_gpu = pauli::propagate_with_grad_metal(
+        obs, c, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, 0, cfg);
+    CHECK(g_gpu.stats.gpu_gates == 1u);
+    CHECK(std::abs(g_gpu.expectation) < 1e-5);
+    CHECK(std::abs(g_gpu.grad_gates[0] - neg_sqrt2) < 1e-4);
+  }
+
+  // 3. Multi-gate mid-circuit cancellation: O = 0.6 Y + 0.8 Z, gate0=R_Y(0.37), gate1=R_X(atan2(0.8, 0.6)).
+  //    Also verify across checkpoint boundary (stride=1) and single segment (stride=2).
+  {
+    pauli::PauliSum<1, float> obs;
+    obs.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 0.6f);
+    obs.add_term(pauli::Pauli64::single(0, pauli::SinglePauli::Z), 0.8f);
+    pauli::Circuit<1> c(1);
+    c.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::Y), 0.37, 0);
+    c.add_rotation(pauli::Pauli64::single(0, pauli::SinglePauli::X), std::atan2(0.8, 0.6), 1);
+
+    pauli::MetalConfig cfg{};
+    cfg.gpu_threshold = 0;
+    for (std::size_t stride : {std::size_t{1}, std::size_t{2}}) {
+      const auto g_gpu = pauli::propagate_with_grad_metal(
+          obs, c, pauli::TruncationConfig::exact(), pauli::InitialState::Zero, stride, cfg);
+      CHECK(std::abs(g_gpu.expectation) < 1e-6);
+      CHECK(std::abs(g_gpu.grad_gates[0]) < 1e-5);
+      CHECK(std::abs(g_gpu.grad_gates[1] + std::cos(0.37)) < 1e-5);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -427,9 +494,10 @@ int main() {
   test_gpu_ad_and_guards();
   test_156q_multistep_parity();
   test_p2_hardening_and_telemetry();
+  test_ad_exact_zero_cancellation();
 
   std::cout << "ALL pauli_metal GPU TESTS PASSED (W=1/2/4 parity, forced delta==0, Tier-1 split, "
                "Tier-2 CPU UMA fallback, GPU Checkpointed AD + guards, 156q W=4 multistep, "
-               "P2 clamp/noise-max-weight/exact-telemetry)\n";
+               "P2 clamp/noise-max-weight/exact-telemetry, AD exact-zero cancellation)\n";
   return 0;
 }
