@@ -1,0 +1,14 @@
+build/
+build-*/
+CMakeCache.txt
+CMakeFiles/
+*.metallib
+*.air
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+.pytest_cache/
+*.egg-info/
+dist/
+.DS_Store
