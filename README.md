@@ -1,5 +1,7 @@
 # pauli-metal
 
+[![CI](https://github.com/Nn1co/pauli-metal/actions/workflows/ci.yml/badge.svg)](https://github.com/Nn1co/pauli-metal/actions/workflows/ci.yml)
+
 Native C++20, Apple Silicon Metal, and Python (`nanobind`) engine for differentiable Heisenberg-picture Pauli propagation and commutator algebra on up to 256 qubits.
 
 ## Architecture
@@ -27,11 +29,14 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-### Python Editable Install
+### Python Editable Install & Test Suite
 
 ```bash
 pip install --no-build-isolation -e .
+pytest tests/test_python.py -v
 ```
+
+GitHub Actions CI (`.github/workflows/ci.yml`, `macos-15` Apple Silicon) compiles all C++20 targets and MSL 3.1 shaders with `-Werror` and runs CTest + `pytest`; on headless CI VMs where `MTLCreateSystemDefaultDevice()` is absent, `test_metal` and Metal `pytest` cases skip cleanly while all CPU tests run in full.
 
 ## Quickstart
 
@@ -95,6 +100,17 @@ AD workloads (`W3a`/`W3b`) use identical `checkpoint_stride = 48` on both CPU an
 | 156q Heavy-Hex **AD** `M=2, stride=48` | 156 (`4`) | 67,737 | 3,267.1 ms | **569.6 ms** | **5.74x** | 50.5 GB/s (15.8%) | `6.26e-09` | `1.47e-07` |
 | Small-front negative control (`< 8192`) | 156 (`4`) | 4,359 | 12.50 ms | **12.49 ms** | **1.00x** | 0.0 (CPU UMA path) | `0.00e+00` | — |
 
+### Metal GPU (`float32`) vs. `PauliPropagation.jl` v0.10.0 (Julia 1.13.5, 1T & 10T, `Float64`)
+
+Identical exported circuits, persistent Julia subprocess (`-t 10`), 2 full JIT warmup passes excluded from timing, and 3 interleaved `P/J/M/M/J/P` blocks (6 timed runs/arm). Benchmarks both the standard 1-thread `PauliSum` dict container and the tuned 10-thread zone-partitioned `MultiPauliSum(VectorPauliSum, 16)` container (`Float64` real 8 B/coeff, verified faster than `Float32` in `PauliPropagation.jl` v0.10.0). Single-threaded C++ CPU FP64 parity against `PauliPropagation.jl` is `<= 4.44e-16` on all four workloads.
+
+| Workload | Qubits (`W`) | Peak Terms | `PauliSum` 1T | `MultiPauliSum` 10T | `pauli-metal` Metal | vs. JL 1T | vs. JL 10T | `|Metal - JL|` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 2,306.9 ms | 352.4 ms | **198.6 ms** | **11.62x** | **1.77x** | `1.20e-08` |
+| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 3,696.4 ms | 462.1 ms | **256.2 ms** | **14.43x** | **1.80x** | `1.17e-08` |
+| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 11,504.2 ms | 650.2 ms | **418.1 ms** | **27.52x** | **1.56x** | `2.43e-08` |
+| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 7,649.9 ms | 730.0 ms | **294.3 ms** | **25.99x** | **2.48x** | `1.90e-08` |
+
 ### Metal GPU (`float32`) vs. `paulistrings-rs` v0.2.0 (10-Core Rayon Rust CPU, `Complex64`)
 
 Identical exported circuits and truncation cutoffs (`And(WeightCutoff, CoefficientThreshold)`). Comparison context: `paulistrings-rs` v0.2.0 stores `Complex64` coefficients (16 B/coeff, FP64) across 10 CPU threads, whereas `pauli-metal` stores real `float32` coefficients (4 B/coeff) on Metal GPU and additionally supports native GPU Checkpointed AD. Single-threaded C++ CPU FP64 parity against `paulistrings-rs` is `< 1e-12` on all four workloads.
@@ -105,6 +121,8 @@ Identical exported circuits and truncation cutoffs (`And(WeightCutoff, Coefficie
 | 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 532.9 ms | **256.6 ms** | **2.08x** | `1.17e-08` |
 | 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 713.7 ms | **407.1 ms** | **1.75x** | `2.43e-08` |
 | 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 623.5 ms | **291.1 ms** | **2.14x** | `1.90e-08` |
+
+Across all four workloads on M1 Max, `pauli-metal` Metal (`float32`) runs `11.6x–27.5x` faster than 1T `PauliPropagation.jl`, `1.56x–2.48x` faster than tuned 10T `PauliPropagation.jl` (`MultiPauliSum`), and `1.75x–2.14x` faster than 10T `paulistrings-rs` (`Complex64`), while matching FP64 baselines to `<= 2.43e-08`.
 
 ## License
 
