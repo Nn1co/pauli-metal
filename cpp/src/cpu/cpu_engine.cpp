@@ -382,7 +382,8 @@ template <std::size_t W, typename Scalar>
 
   const TruncationConfig exact_trunc = TruncationConfig::exact();
   for (std::size_t rev = circuit.gates.size(); rev > 0; --rev) {
-    apply_gate_step(cur_w, cur_c, circuit.gates[rev - 1u], exact_trunc, nxt_w, nxt_c, scratch, stats);
+    apply_gate_step(cur_w, cur_c, circuit.gates[rev - 1u], exact_trunc, nxt_w, nxt_c, scratch, stats,
+                    /*preserve_zeros=*/true);
     cur_w.swap(nxt_w);
     cur_c.swap(nxt_c);
   }
