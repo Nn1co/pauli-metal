@@ -574,7 +574,10 @@ void test_ad_memory_budgeted_window() {
 }  // namespace
 
 int main() {
-  CHECK(pauli::metal_is_available());
+  if (!pauli::metal_is_available()) {
+    std::cout << "SKIPPED: no Metal GPU device available\n";
+    return 0;
+  }
   std::cout << "Metal device: " << pauli::metal_device_name() << "\n";
 
   test_width_parity<1>(16, {0, 1, 2, 15});
