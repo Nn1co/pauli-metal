@@ -12,7 +12,7 @@ namespace pauli {
 struct MetalConfig {
   std::size_t gpu_threshold = 8192;        // Active terms < threshold run on CPU FP32 (UMA handoff)
   uint32_t max_tg_pair_cap = 992;          // C_TG_MAX: fits <= 16 KB TG mem (2x Apple7 occupancy)
-  uint32_t batch_size = 32;                // Rotation gates batched per MTLCommandBuffer (3-arena rollback)
+  uint32_t batch_size = 64;                // Rotation gates batched per MTLCommandBuffer (zero-waste partial commit)
   uint32_t min_hash_bits = 0;              // 0 = auto; >0 forces minimum B = log2(P) (useful in tests)
   uint64_t hash_seed = 0x9e3779b97f4a7c15ULL;
   std::size_t ad_memory_budget_mb = 2048;  // Peak GPU AD replay pool memory budget in MiB

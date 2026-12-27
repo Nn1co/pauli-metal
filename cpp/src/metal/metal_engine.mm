@@ -318,6 +318,13 @@ struct GpuArena {
   id<MTLBuffer> adj_buf = nil;
   id<MTLBuffer> start_buf = nil;
   id<MTLBuffer> len_buf = nil;
+  // Cached UMA raw pointers (avoids per-element ObjC [MTLBuffer contents] messaging in tight loops).
+  uint32_t* x_p = nullptr;
+  uint32_t* z_p = nullptr;
+  float* c_p = nullptr;
+  float* adj_p = nullptr;
+  uint32_t* start_p = nullptr;
+  uint32_t* len_p = nullptr;
 
   void allocate(id<MTLDevice> dev, uint64_t new_cap, uint32_t new_bcap, bool with_adj = false) {
     cap = std::max<uint64_t>(new_cap, 256u);
@@ -330,14 +337,22 @@ struct GpuArena {
     len_buf = [dev newBufferWithLength:(bucket_cap * sizeof(uint32_t)) options:opt];
     if (with_adj) {
       adj_buf = [dev newBufferWithLength:(cap * sizeof(float)) options:opt];
+      adj_p = static_cast<float*>([adj_buf contents]);
     } else {
       adj_buf = nil;
+      adj_p = nullptr;
     }
+    x_p = static_cast<uint32_t*>([x_buf contents]);
+    z_p = static_cast<uint32_t*>([z_buf contents]);
+    c_p = static_cast<float*>([c_buf contents]);
+    start_p = static_cast<uint32_t*>([start_buf contents]);
+    len_p = static_cast<uint32_t*>([len_buf contents]);
   }
 
   void ensure_adj(id<MTLDevice> dev) {
     if (!adj_buf || [adj_buf length] < cap * sizeof(float)) {
       adj_buf = [dev newBufferWithLength:(cap * sizeof(float)) options:MTLResourceStorageModeShared];
+      adj_p = static_cast<float*>([adj_buf contents]);
     }
   }
 
@@ -348,19 +363,21 @@ struct GpuArena {
                                         options:MTLResourceStorageModeShared];
     id<MTLBuffer> nl = [dev newBufferWithLength:(next_bcap * sizeof(uint32_t))
                                         options:MTLResourceStorageModeShared];
-    if (start_buf) std::memcpy([ns contents], [start_buf contents], bucket_cap * sizeof(uint32_t));
-    if (len_buf) std::memcpy([nl contents], [len_buf contents], bucket_cap * sizeof(uint32_t));
+    if (start_buf) std::memcpy([ns contents], start_p, bucket_cap * sizeof(uint32_t));
+    if (len_buf) std::memcpy([nl contents], len_p, bucket_cap * sizeof(uint32_t));
     start_buf = ns;
     len_buf = nl;
+    start_p = static_cast<uint32_t*>([start_buf contents]);
+    len_p = static_cast<uint32_t*>([len_buf contents]);
     bucket_cap = next_bcap;
   }
 
-  uint32_t* x_ptr() const noexcept { return static_cast<uint32_t*>([x_buf contents]); }
-  uint32_t* z_ptr() const noexcept { return static_cast<uint32_t*>([z_buf contents]); }
-  float* c_ptr() const noexcept { return static_cast<float*>([c_buf contents]); }
-  float* adj_ptr() const noexcept { return static_cast<float*>([adj_buf contents]); }
-  uint32_t* start_ptr() const noexcept { return static_cast<uint32_t*>([start_buf contents]); }
-  uint32_t* len_ptr() const noexcept { return static_cast<uint32_t*>([len_buf contents]); }
+  uint32_t* x_ptr() const noexcept { return x_p; }
+  uint32_t* z_ptr() const noexcept { return z_p; }
+  float* c_ptr() const noexcept { return c_p; }
+  float* adj_ptr() const noexcept { return adj_p; }
+  uint32_t* start_ptr() const noexcept { return start_p; }
+  uint32_t* len_ptr() const noexcept { return len_p; }
 
   PauliWord<W> load_word(uint32_t idx) const noexcept {
     PauliWord<W> w{};
@@ -574,46 +591,79 @@ struct MetalSession {
     const uint32_t* starts = a.start_ptr();
     const uint32_t* lens = a.len_ptr();
     const float* cp = a.c_ptr();
+    const uint32_t* xp = a.x_ptr();
+    const uint32_t* zp = a.z_ptr();
+    const uint64_t cap = a.cap;
     const std::size_t total = static_cast<std::size_t>(active_terms());
-    std::vector<PauliWord<W>> words;
-    std::vector<float> coeffs;
-    words.reserve(total);
-    coeffs.reserve(total);
+    std::vector<PauliWord<W>> words(total);
+    std::vector<float> coeffs(total);
+    PauliWord<W>* wp = words.data();
+    float* out_c = coeffs.data();
+    std::size_t pos = 0u;
     for (uint32_t b = 0; b < num_buckets; ++b) {
-      const uint32_t s = starts[b];
       const uint32_t l = lens[b];
+      if (l == 0u) continue;
+      const uint32_t s = starts[b];
+      std::memcpy(out_c + pos, cp + s, static_cast<std::size_t>(l) * sizeof(float));
       for (uint32_t i = 0; i < l; ++i) {
-        words.push_back(a.load_word(s + i));
-        coeffs.push_back(cp[s + i]);
+        const uint32_t idx = s + i;
+        PauliWord<W>& dst = wp[pos + i];
+        for (std::size_t wi = 0; wi < W; ++wi) {
+          const uint32_t xlo = xp[(2u * wi) * cap + idx];
+          const uint32_t xhi = xp[(2u * wi + 1u) * cap + idx];
+          const uint32_t zlo = zp[(2u * wi) * cap + idx];
+          const uint32_t zhi = zp[(2u * wi + 1u) * cap + idx];
+          dst.x[wi] = static_cast<uint64_t>(xlo) | (static_cast<uint64_t>(xhi) << 32u);
+          dst.z[wi] = static_cast<uint64_t>(zlo) | (static_cast<uint64_t>(zhi) << 32u);
+        }
       }
+      pos += l;
     }
     return PauliSum<W, float>::from_unique(std::move(words), std::move(coeffs));
   }
 
   void grow_arenas(uint64_t min_needed) {
-    const uint64_t new_cap = std::max<uint64_t>(std::bit_ceil(min_needed * 2u + 1024u),
-                                                arenas[cur].cap * 2u);
+    const uint64_t raw_target =
+        std::max<uint64_t>(min_needed * 2u + 4096u, arenas[cur].cap * 2u);
+    const uint64_t new_cap = (raw_target + 4095u) & ~uint64_t{4095u};
     const uint32_t bcap = arenas[cur].bucket_cap;
     GpuArena<W> compacted;
     compacted.allocate(rt.device, new_cap, bcap);
 
     const auto& src = arenas[cur];
-    const uint32_t* ss = src.start_ptr();
     const uint32_t* sl = src.len_ptr();
-    const float* sc = src.c_ptr();
     uint32_t* ds = compacted.start_ptr();
     uint32_t* dl = compacted.len_ptr();
-    float* dc = compacted.c_ptr();
-
     uint32_t acc = 0u;
     for (uint32_t b = 0; b < num_buckets; ++b) {
       ds[b] = acc;
       dl[b] = sl[b];
-      for (uint32_t i = 0; i < sl[b]; ++i) {
-        compacted.store_word(acc + i, src.load_word(ss[b] + i));
-        dc[acc + i] = sc[ss[b] + i];
-      }
       acc += sl[b];
+    }
+
+    if (acc > 0u) {
+      @autoreleasepool {
+        id<MTLCommandBuffer> cb = [rt.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        CompactParams cp{num_buckets, src.cap, compacted.cap, 0u};
+        [enc setComputePipelineState:pso.compact_slabs];
+        [enc setBuffer:src.x_buf offset:0 atIndex:0];
+        [enc setBuffer:src.z_buf offset:0 atIndex:1];
+        [enc setBuffer:src.c_buf offset:0 atIndex:2];
+        [enc setBuffer:src.start_buf offset:0 atIndex:3];
+        [enc setBuffer:src.len_buf offset:0 atIndex:4];
+        [enc setBuffer:compacted.x_buf offset:0 atIndex:5];
+        [enc setBuffer:compacted.z_buf offset:0 atIndex:6];
+        [enc setBuffer:compacted.c_buf offset:0 atIndex:7];
+        [enc setBuffer:compacted.start_buf offset:0 atIndex:8];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(num_buckets, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(kTgThreads, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        record_cmd_time(cb);
+      }
     }
 
     arenas[0] = compacted;
@@ -1297,15 +1347,37 @@ struct MetalSession {
           do_compact();
         }
       } else {
-        // Roll back to untouched snap and execute up through abort_gate single-step.
-        cur = snap;
+        // Zero-waste partial commit: gates [0 .. ok_gates - 1] completed cleanly into committed_arena
+        // (gate ok_gates aborted in slab_scan_stage2 before touching committed_arena or telemetry).
+        const uint32_t ok_gates =
+            std::min<uint32_t>(st.abort_gate, static_cast<uint32_t>(batch_gates.size()));
+        int committed_arena = snap;
         f2 = snap_hash;
-        const uint32_t up_to = std::min<uint32_t>(st.abort_gate + 1u,
-                                                  static_cast<uint32_t>(batch_gates.size()));
-        for (uint32_t bi = 0; bi < up_to; ++bi) {
-          execute_single_gate(gates[batch_gates[bi]], trunc);
+        uint32_t ok_delta0 = 0u;
+        for (uint32_t bi = 0u; bi < ok_gates; ++bi) {
+          const auto& gate = gates[batch_gates[bi]];
+          if (const auto* rot = std::get_if<PauliRotation<W>>(&gate)) {
+            if (f2.hash(rot->generator) == 0u) ++ok_delta0;
+            committed_arena = (committed_arena == ping1) ? ping2 : ping1;
+          } else {
+            if (const auto* cg = std::get_if<CliffordGate>(&gate)) {
+              f2.apply_clifford_inverse(*cg);
+            }
+            if (committed_arena == snap) committed_arena = ping1;
+          }
         }
-        pos -= up_to;
+        cur = committed_arena;
+        collect_telemetry();
+        stats.gpu_gates += ok_gates;
+        stats.delta0_gates += ok_delta0;
+        stats.peak_terms = std::max<std::size_t>(stats.peak_terms, st.peak_active);
+
+        if (ok_gates < batch_gates.size()) {
+          execute_single_gate(gates[batch_gates[ok_gates]], trunc);
+          pos -= (ok_gates + 1u);
+        } else {
+          pos -= ok_gates;
+        }
       }
     }
   }
