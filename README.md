@@ -38,6 +38,14 @@ pytest tests/test_python.py -v
 
 GitHub Actions CI (`.github/workflows/ci.yml`, `macos-15` Apple Silicon) compiles all C++20 targets and MSL 3.1 shaders with `-Werror` and runs CTest + `pytest`; on headless CI VMs where `MTLCreateSystemDefaultDevice()` is absent, `test_metal` and Metal `pytest` cases skip cleanly while all CPU tests run in full.
 
+### Standalone Examples
+
+```bash
+python examples/01_quickstart.py
+python examples/02_heavy_hex_156q_ad.py
+python examples/03_bench_self.py
+```
+
 ## Quickstart
 
 ```python
@@ -91,14 +99,14 @@ AD workloads (`W3a`/`W3b`) use identical `checkpoint_stride = 48` on both CPU an
 
 | Workload | Qubits (`W`) | Peak Terms | CPU32 Med | Metal Med | Speedup | Exact BW (`%320 GB/s`) | `|Metal - CPU32|` | `max|g_M - g_C|` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 814.3 ms | **196.5 ms** | **4.14x** | 100.6 GB/s (31.4%) | `1.06e-08` | — |
-| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 1,301.7 ms | **254.2 ms** | **5.12x** | 119.1 GB/s (37.2%) | `8.36e-09` | — |
-| 156q Heavy-Hex Noisy `M=4, p2=0.01` | 156 (`4`) | 129,442 | 1,182.9 ms | **248.2 ms** | **4.77x** | **137.1 GB/s (42.8%)** | `5.65e-09` | — |
-| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 3,402.4 ms | **417.5 ms** | **8.15x** | 52.3 GB/s (16.3%) | `3.24e-08` | — |
-| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 2,342.1 ms | **294.5 ms** | **7.95x** | 104.5 GB/s (32.7%) | `1.29e-08` | — |
-| 156q Heavy-Hex **AD** `M=1, stride=48` | 156 (`4`) | 43,034 | 730.3 ms | **199.3 ms** | **3.66x** | 29.3 GB/s (9.1%) | `2.12e-09` | `5.21e-08` |
-| 156q Heavy-Hex **AD** `M=2, stride=48` | 156 (`4`) | 67,737 | 3,267.1 ms | **569.6 ms** | **5.74x** | 50.5 GB/s (15.8%) | `6.26e-09` | `1.47e-07` |
-| Small-front negative control (`< 8192`) | 156 (`4`) | 4,359 | 12.50 ms | **12.49 ms** | **1.00x** | 0.0 (CPU UMA path) | `0.00e+00` | — |
+| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 813.8 ms | **126.0 ms** | **6.46x** | 156.9 GB/s (49.0%) | `1.06e-08` | — |
+| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 1,282.7 ms | **178.9 ms** | **7.17x** | 169.2 GB/s (52.9%) | `8.36e-09` | — |
+| 156q Heavy-Hex Noisy `M=4, p2=0.01` | 156 (`4`) | 129,442 | 1,176.1 ms | **189.3 ms** | **6.21x** | **179.7 GB/s (56.2%)** | `5.65e-09` | — |
+| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 3,379.3 ms | **197.8 ms** | **17.09x** | 110.4 GB/s (34.5%) | `3.24e-08` | — |
+| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 2,330.9 ms | **177.8 ms** | **13.11x** | 173.1 GB/s (54.1%) | `1.29e-08` | — |
+| 156q Heavy-Hex **AD** `M=1, stride=48` | 156 (`4`) | 43,034 | 716.9 ms | **173.3 ms** | **4.14x** | 33.7 GB/s (10.5%) | `2.12e-09` | `5.21e-08` |
+| 156q Heavy-Hex **AD** `M=2, stride=48` | 156 (`4`) | 67,737 | 3,246.0 ms | **482.6 ms** | **6.73x** | 59.6 GB/s (18.6%) | `6.26e-09` | `1.47e-07` |
+| Small-front negative control (`< 8192`) | 156 (`4`) | 4,359 | 12.51 ms | **12.51 ms** | **1.00x** | 0.0 (CPU UMA path) | `0.00e+00` | — |
 
 ### Metal GPU (`float32`) vs. `PauliPropagation.jl` v0.10.0 (Julia 1.13.5, 1T & 10T, `Float64`)
 
@@ -106,10 +114,10 @@ Identical exported circuits, persistent Julia subprocess (`-t 10`), 2 full JIT w
 
 | Workload | Qubits (`W`) | Peak Terms | `PauliSum` 1T | `MultiPauliSum` 10T | `pauli-metal` Metal | vs. JL 1T | vs. JL 10T | `|Metal - JL|` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 2,306.9 ms | 352.4 ms | **198.6 ms** | **11.62x** | **1.77x** | `1.20e-08` |
-| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 3,696.4 ms | 462.1 ms | **256.2 ms** | **14.43x** | **1.80x** | `1.17e-08` |
-| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 11,504.2 ms | 650.2 ms | **418.1 ms** | **27.52x** | **1.56x** | `2.43e-08` |
-| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 7,649.9 ms | 730.0 ms | **294.3 ms** | **25.99x** | **2.48x** | `1.90e-08` |
+| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 2,302.8 ms | 321.5 ms | **129.7 ms** | **17.76x** | **2.48x** | `1.20e-08` |
+| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 3,666.6 ms | 430.1 ms | **180.7 ms** | **20.30x** | **2.38x** | `1.17e-08` |
+| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 11,462.7 ms | 661.9 ms | **196.4 ms** | **58.35x** | **3.37x** | `2.43e-08` |
+| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 7,558.1 ms | 681.2 ms | **172.6 ms** | **43.79x** | **3.95x** | `1.90e-08` |
 
 ### Metal GPU (`float32`) vs. `paulistrings-rs` v0.2.0 (10-Core Rayon Rust CPU, `Complex64`)
 
@@ -117,12 +125,12 @@ Identical exported circuits and truncation cutoffs (`And(WeightCutoff, Coefficie
 
 | Workload | Qubits (`W`) | Peak Terms | `paulistrings-rs` 10T | `pauli-metal` Metal | Metal vs. Rust 10T | `|Metal - Rust|` |
 |---|---:|---:|---:|---:|---:|---:|
-| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 395.4 ms | **199.9 ms** | **1.98x** | `1.20e-08` |
-| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 532.9 ms | **256.6 ms** | **2.08x** | `1.17e-08` |
-| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 713.7 ms | **407.1 ms** | **1.75x** | `2.43e-08` |
-| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 623.5 ms | **291.1 ms** | **2.14x** | `1.90e-08` |
+| 156q Heavy-Hex DCD `M=3, w<=7` | 156 (`4`) | 238,201 | 388.7 ms | **128.2 ms** | **3.03x** | `1.20e-08` |
+| 156q Heavy-Hex DCD `M=3, w<=8` | 156 (`4`) | 384,278 | 522.6 ms | **180.9 ms** | **2.89x** | `1.17e-08` |
+| 64q 2D `8x8` DCD `M=2, w<=7` | 64 (`1`) | 2,394,670 | 633.2 ms | **194.3 ms** | **3.26x** | `2.43e-08` |
+| 100q 2D `10x10` DCD `M=2, w<=6` | 100 (`2`) | 1,076,692 | 616.7 ms | **174.3 ms** | **3.54x** | `1.90e-08` |
 
-Across all four workloads on M1 Max, `pauli-metal` Metal (`float32`) runs `11.6x–27.5x` faster than 1T `PauliPropagation.jl`, `1.56x–2.48x` faster than tuned 10T `PauliPropagation.jl` (`MultiPauliSum`), and `1.75x–2.14x` faster than 10T `paulistrings-rs` (`Complex64`), while matching FP64 baselines to `<= 2.43e-08`.
+Across all four workloads on M1 Max (`v0.2.0`), `pauli-metal` Metal (`float32`) runs `17.8x–58.4x` faster than 1T `PauliPropagation.jl`, `2.38x–3.95x` faster than tuned 10T `PauliPropagation.jl` (`MultiPauliSum`), and `2.89x–3.54x` faster than 10T `paulistrings-rs` (`Complex64`), while matching FP64 baselines to `<= 2.43e-08`.
 
 ## License
 
