@@ -151,7 +151,11 @@ constexpr uint32_t kMaxBuckets = 1u << kMaxHashBits;
 constexpr uint32_t kMaxTgPairHardCap = 992u; // Hard limit matching threadgroup pair_a_lo[992]
 constexpr uint32_t kScanBlock = 256u;
 constexpr uint32_t kTgThreads = 128u;
-constexpr uint32_t kMaxAvgLoad = 192u;
+template <std::size_t W>
+constexpr uint32_t tg_threads_for_width() noexcept {
+  return (W <= 2) ? 256u : 128u;
+}
+constexpr uint32_t kMaxAvgLoad = 288u;
 constexpr uint32_t kSplitMinAvg = 32u;
 
 void validate_metal_truncation(const TruncationConfig& trunc) {
@@ -1098,7 +1102,7 @@ struct MetalSession {
     [enc setBuffer:block_off_buf offset:0 atIndex:3];
     [enc setBuffer:status_buf offset:0 atIndex:4];
     [enc setBytes:&sp length:sizeof(sp) atIndex:5];
-    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kScanBlock, 1, 1)];
 
     if (num_blocks > 1u) {
       [enc setComputePipelineState:rt.scan_s3];
@@ -1145,7 +1149,7 @@ struct MetalSession {
     [enc setBytes:&rp length:sizeof(rp) atIndex:12];
     const uint32_t n_tgs = (delta == 0u) ? num_buckets : (num_buckets / 2u);
     [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(kTgThreads, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(tg_threads_for_width<W>(), 1, 1)];
   }
 
   void encode_gate(id<MTLComputeCommandEncoder> enc,

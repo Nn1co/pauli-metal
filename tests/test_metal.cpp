@@ -165,7 +165,7 @@ void test_forced_delta0() {
 void test_tier1_bucket_split() {
   constexpr uint32_t N = 16;
   pauli::Circuit<1> c(N);
-  // 2 layers of non-integrable mixed-field Ising + CD on 16q grows front well past 16 * 192 = 3,072!
+  // 2 layers of non-integrable mixed-field Ising + CD on 16q grows front well past 16 * 288 = 4,608!
   for (int layer = 0; layer < 2; ++layer) {
     for (uint32_t i = 0; i < N; ++i) {
       c.add_rotation(pauli::Pauli64::single(i, pauli::SinglePauli::X), -0.35);
@@ -184,7 +184,7 @@ void test_tier1_bucket_split() {
 
   pauli::TruncationConfig trunc;
   trunc.max_weight = 6;
-  trunc.min_abs_coeff = 5e-4;
+  trunc.min_abs_coeff = 2e-4;
 
   pauli::MetalConfig cfg{};
   cfg.gpu_threshold = 0;
@@ -192,7 +192,7 @@ void test_tier1_bucket_split() {
 
   const auto cpu = pauli::propagate(obs, c, trunc, pauli::InitialState::Plus);
   const auto gpu = pauli::propagate_metal(obs, c, trunc, pauli::InitialState::Plus, cfg);
-  CHECK(gpu.stats.peak_terms > 3072u);
+  CHECK(gpu.stats.peak_terms > 4608u);
   CHECK(gpu.stats.bucket_splits >= 1u);
   CHECK(gpu.stats.peak_buckets >= 32u);
   CHECK(std::abs(gpu.expectation - cpu.expectation) < 1e-3);

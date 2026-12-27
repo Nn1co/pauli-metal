@@ -11,9 +11,17 @@ using namespace metal;
 // - Gap-tolerant slabs (bucket_start[b], bucket_len[b]) with GPU prefix scan & rollback.
 
 constant uint kHashCap = 2048u;
-constant uint kHashMask = 2047u;
 constant uint kEmptySlot = 0xFFFFFFFFu;
 constant uint kScanBlock = 256u;
+
+inline uint choose_hcap(uint n) {
+  // Power-of-2 capacity inside ht[kHashCap] (multiple of 128/256, worst-case load <= 0.625).
+  if (n <= 80u) return 128u;
+  if (n <= 160u) return 256u;
+  if (n <= 320u) return 512u;
+  if (n <= 640u) return 1024u;
+  return kHashCap;
+}
 
 struct StatusFlags {
   uint abort_flag;       // Non-zero => skip remaining gates in batch & rollback
@@ -143,10 +151,13 @@ inline void load_word(device const uint* x_buf,
                       uint idx,
                       thread uint (&wx)[L32],
                       thread uint (&wz)[L32]) {
+  device const uint* xp = x_buf + ulong(idx);
+  device const uint* zp = z_buf + ulong(idx);
   for (uint l = 0u; l < L32; ++l) {
-    ulong off = ulong(l) * cap + ulong(idx);
-    wx[l] = x_buf[off];
-    wz[l] = z_buf[off];
+    wx[l] = *xp;
+    wz[l] = *zp;
+    xp += cap;
+    zp += cap;
   }
 }
 
@@ -157,10 +168,13 @@ inline void store_word(device uint* x_buf,
                        uint idx,
                        thread const uint (&wx)[L32],
                        thread const uint (&wz)[L32]) {
+  device uint* xp = x_buf + ulong(idx);
+  device uint* zp = z_buf + ulong(idx);
   for (uint l = 0u; l < L32; ++l) {
-    ulong off = ulong(l) * cap + ulong(idx);
-    x_buf[off] = wx[l];
-    z_buf[off] = wz[l];
+    *xp = wx[l];
+    *zp = wz[l];
+    xp += cap;
+    zp += cap;
   }
 }
 
@@ -386,37 +400,63 @@ kernel void slab_scan_stage2(device const uint* block_res_sum  [[buffer(0)]],
                              device uint* block_offsets        [[buffer(3)]],
                              device StatusFlags* status        [[buffer(4)]],
                              constant ScanParams& p            [[buffer(5)]],
-                             uint tid                          [[thread_position_in_threadgroup]]) {
-  if (tid != 0u) return;
+                             uint tid                          [[thread_position_in_threadgroup]],
+                             uint simd_lane                    [[thread_index_in_simdgroup]],
+                             uint simd_id                      [[simdgroup_index_in_threadgroup]]) {
   if (status->abort_flag != 0u) return;
 
-  uint acc_r = 0u;
-  uint acc_a = 0u;
-  uint mx = 0u;
-  for (uint i = 0u; i < p.num_blocks; ++i) {
-    block_offsets[i] = acc_r;
-    acc_r += block_res_sum[i];
-    acc_a += block_act_sum[i];
-    mx = max(mx, block_max_pair[i]);
-  }
-  status->total_active = acc_a;
-  status->total_reserved = acc_r;
-  status->max_pair = mx;
-  if (acc_a > status->peak_active) status->peak_active = acc_a;
+  uint r = (tid < p.num_blocks) ? block_res_sum[tid] : 0u;
+  uint a = (tid < p.num_blocks) ? block_act_sum[tid] : 0u;
+  uint m = (tid < p.num_blocks) ? block_max_pair[tid] : 0u;
 
-  uint reason = 0u;
-  if (acc_r > p.out_cap) reason |= 1u;
-  if (mx > p.max_tg_pair_cap && p.allow_tier2_skip == 0u) reason |= 2u;
-  bool can_split = (p.num_buckets < p.max_buckets);
-  if (can_split && p.allow_tier2_skip == 0u &&
-      ((acc_a > p.num_buckets * p.max_avg_load) ||
-       (mx > p.max_tg_pair_cap && acc_a >= p.num_buckets * p.split_min_avg))) {
-    reason |= 4u;
+  uint s_res = simd_prefix_exclusive_sum(r);
+  uint s_res_tot = simd_sum(r);
+  uint s_act_tot = simd_sum(a);
+  uint s_max_p = simd_max(m);
+
+  threadgroup uint tg_res[8];
+  threadgroup uint tg_act[8];
+  threadgroup uint tg_max[8];
+  threadgroup uint tg_off[8];
+  if (simd_lane == 0u) {
+    tg_res[simd_id] = s_res_tot;
+    tg_act[simd_id] = s_act_tot;
+    tg_max[simd_id] = s_max_p;
   }
-  if (reason != 0u) {
-    status->abort_flag = 1u;
-    status->abort_gate = p.gate_idx;
-    status->abort_reason = reason;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint acc_r = 0u, acc_a = 0u, mx = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      tg_off[s] = acc_r;
+      acc_r += tg_res[s];
+      acc_a += tg_act[s];
+      mx = max(mx, tg_max[s]);
+    }
+    status->total_active = acc_a;
+    status->total_reserved = acc_r;
+    status->max_pair = mx;
+    if (acc_a > status->peak_active) status->peak_active = acc_a;
+
+    uint reason = 0u;
+    if (acc_r > p.out_cap) reason |= 1u;
+    if (mx > p.max_tg_pair_cap && p.allow_tier2_skip == 0u) reason |= 2u;
+    bool can_split = (p.num_buckets < p.max_buckets);
+    if (can_split && p.allow_tier2_skip == 0u &&
+        ((acc_a > p.num_buckets * p.max_avg_load) ||
+         (mx > p.max_tg_pair_cap && acc_a >= p.num_buckets * p.split_min_avg))) {
+      reason |= 4u;
+    }
+    if (reason != 0u) {
+      status->abort_flag = 1u;
+      status->abort_gate = p.gate_idx;
+      status->abort_reason = reason;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid < p.num_blocks) {
+    block_offsets[tid] = tg_off[simd_id] + s_res;
   }
 }
 
@@ -465,13 +505,14 @@ kernel void clifford_kernel(device const uint* in_x           [[buffer(0)]],
   }
 
   threadgroup uint write_off;
-  threadgroup uint simd_totals[4];
-  threadgroup uint simd_offs[4];
-  threadgroup float simd_drop[4];
-  threadgroup uint simd_dcnt[4];
+  threadgroup uint simd_totals[8];
+  threadgroup uint simd_offs[8];
+  threadgroup float simd_drop[8];
+  threadgroup uint simd_dcnt[8];
   if (tid == 0u) write_off = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  uint num_simds = tgs >> 5u;
   float my_drop = 0.0f;
   uint my_dcnt = 0u;
   for (uint base = 0u; base < len; base += tgs) {
@@ -503,7 +544,7 @@ kernel void clifford_kernel(device const uint* in_x           [[buffer(0)]],
     uint chunk_kept = 0u;
     if (tid == 0u) {
       uint acc = 0u;
-      for (uint s = 0u; s < 4u; ++s) {
+      for (uint s = 0u; s < num_simds; ++s) {
         simd_offs[s] = acc;
         acc += simd_totals[s];
       }
@@ -530,8 +571,11 @@ kernel void clifford_kernel(device const uint* in_x           [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
     out_len[b] = write_off;
-    telem[b].dropped_l2_sq += simd_drop[0] + simd_drop[1] + simd_drop[2] + simd_drop[3];
-    telem[b].dropped_cnt += simd_dcnt[0] + simd_dcnt[1] + simd_dcnt[2] + simd_dcnt[3];
+    float dsum = 0.0f;
+    uint csum = 0u;
+    for (uint s = 0u; s < num_simds; ++s) { dsum += simd_drop[s]; csum += simd_dcnt[s]; }
+    telem[b].dropped_l2_sq += dsum;
+    telem[b].dropped_cnt += csum;
     telem[b].in_terms += len;
     telem[b].out_terms += write_off;
   }
@@ -572,13 +616,14 @@ kernel void noise_depol_kernel(device const uint* in_x           [[buffer(0)]],
   uint l1 = p.q1 >> 5u, m1 = 1u << (p.q1 & 31u);
 
   threadgroup uint write_off;
-  threadgroup uint simd_totals[4];
-  threadgroup uint simd_offs[4];
-  threadgroup float simd_drop[4];
-  threadgroup uint simd_dcnt[4];
+  threadgroup uint simd_totals[8];
+  threadgroup uint simd_offs[8];
+  threadgroup float simd_drop[8];
+  threadgroup uint simd_dcnt[8];
   if (tid == 0u) write_off = 0u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
+  uint num_simds = tgs >> 5u;
   float my_drop = 0.0f;
   uint my_dcnt = 0u;
   for (uint base = 0u; base < len; base += tgs) {
@@ -612,7 +657,7 @@ kernel void noise_depol_kernel(device const uint* in_x           [[buffer(0)]],
     uint chunk_kept = 0u;
     if (tid == 0u) {
       uint acc = 0u;
-      for (uint s = 0u; s < 4u; ++s) {
+      for (uint s = 0u; s < num_simds; ++s) {
         simd_offs[s] = acc;
         acc += simd_totals[s];
       }
@@ -639,8 +684,11 @@ kernel void noise_depol_kernel(device const uint* in_x           [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
     out_len[b] = write_off;
-    telem[b].dropped_l2_sq += simd_drop[0] + simd_drop[1] + simd_drop[2] + simd_drop[3];
-    telem[b].dropped_cnt += simd_dcnt[0] + simd_dcnt[1] + simd_dcnt[2] + simd_dcnt[3];
+    float dsum = 0.0f;
+    uint csum = 0u;
+    for (uint s = 0u; s < num_simds; ++s) { dsum += simd_drop[s]; csum += simd_dcnt[s]; }
+    telem[b].dropped_l2_sq += dsum;
+    telem[b].dropped_cnt += csum;
     telem[b].in_terms += len;
     telem[b].out_terms += write_off;
   }
@@ -700,15 +748,20 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
     gz[l] = p.gz[l];
   }
 
+  uint hcap = choose_hcap(total_in);
+  uint hmask = hcap - 1u;
+
   threadgroup atomic_uint ht[kHashCap];      // 8,192 B: (tag16 << 16) | owner_local_id
   threadgroup float pair_a_lo[992];          // 3,968 B (total TG mem <= 16 KB -> 2x Apple7 occupancy)
   threadgroup float pair_a_hi[992];          // 3,968 B
   threadgroup atomic_uint out_cnt0;
   threadgroup atomic_uint out_cnt1;
-  threadgroup float simd_drop[4];
-  threadgroup uint simd_dcnt[4];
+  threadgroup uint has_ac;
+  threadgroup float simd_drop[8];
+  threadgroup uint simd_dcnt[8];
 
-  for (uint i = tid; i < kHashCap; i += tgs) {
+  uint num_simds = tgs >> 5u;
+  for (uint i = tid; i < hcap; i += tgs) {
     atomic_store_explicit(&ht[i], kEmptySlot, memory_order_relaxed);
   }
   for (uint i = tid; i < total_in; i += tgs) {
@@ -718,11 +771,13 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
   if (tid == 0u) {
     atomic_store_explicit(&out_cnt0, 0u, memory_order_relaxed);
     atomic_store_explicit(&out_cnt1, 0u, memory_order_relaxed);
+    has_ac = 0u;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   float my_drop = 0.0f;
   uint my_dcnt = 0u;
+  bool my_ac = false;
 
   // Phase 1: Stream commuting terms directly; insert anti-commuting pairs into 8 KB TG hash.
   for (uint local_id = tid; local_id < total_in; local_id += tgs) {
@@ -750,15 +805,13 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
       continue;
     }
 
-    // Canonical key K is the bucket-b0 representation: wx if from b0, else wx ^ G.
-    uint kx[L32], kz[L32];
-    for (uint l = 0u; l < L32; ++l) {
-      kx[l] = is_hi ? (wx[l] ^ gx[l]) : wx[l];
-      kz[l] = is_hi ? (wz[l] ^ gz[l]) : wz[l];
+    // Canonical key K in-place (bucket-b0 representation: wx if from b0, else wx ^ G).
+    if (is_hi) {
+      for (uint l = 0u; l < L32; ++l) { wx[l] ^= gx[l]; wz[l] ^= gz[l]; }
     }
-    uint h = hash32_key<L32>(kx, kz);
+    uint h = hash32_key<L32>(wx, wz);
     uint tag16 = (h >> 16u) & 0xFFFFu;
-    uint slot = h & kHashMask;
+    uint slot = h & hmask;
     uint my_entry = (tag16 << 16u) | local_id;
     uint owner_id = local_id;
 
@@ -781,38 +834,37 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
         if (other_hi) {
           for (uint l = 0u; l < L32; ++l) { ox[l] ^= gx[l]; oz[l] ^= gz[l]; }
         }
-        if (word_eq<L32>(kx, kz, ox, oz)) {
+        if (word_eq<L32>(wx, wz, ox, oz)) {
           owner_id = other_id;
           break;
         }
       }
-      slot = (slot + 1u) & kHashMask;
+      slot = (slot + 1u) & hmask;
     }
 
     // Race-free write: at most one is_hi==0 thread and one is_hi==1 thread share owner_id.
+    my_ac = true;
     if (is_hi) {
       pair_a_hi[owner_id] = c;
     } else {
       pair_a_lo[owner_id] = c;
     }
   }
+  if (my_ac) has_ac = 1u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  // Phase 2: Scan occupied ht slots (visits each unique canonical pair exactly once).
-  for (uint slot = tid; slot < kHashCap; slot += tgs) {
+  // Phase 2: Scan occupied ht slots (in-place XOR cuts live register arrays in half).
+  if (has_ac != 0u) {
+  for (uint slot = tid; slot < hcap; slot += tgs) {
     uint entry = atomic_load_explicit(&ht[slot], memory_order_relaxed);
     if (entry == kEmptySlot) continue;
     uint local_id = entry & 0xFFFFu;
     bool orig_hi = (local_id >= n0);
     uint src_idx = orig_hi ? (s1 + (local_id - n0)) : (s0 + local_id);
-    uint kx[L32], kz[L32], qx[L32], qz[L32];
+    uint kx[L32], kz[L32];
     load_word<L32>(in_x, in_z, p.in_cap, src_idx, kx, kz);
     if (orig_hi) {
       for (uint l = 0u; l < L32; ++l) { kx[l] ^= gx[l]; kz[l] ^= gz[l]; }
-    }
-    for (uint l = 0u; l < L32; ++l) {
-      qx[l] = kx[l] ^ gx[l];
-      qz[l] = kz[l] ^ gz[l];
     }
 
     float s = float(heisenberg_sign<L32>(gx, gz, kx, kz));
@@ -834,17 +886,19 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
       }
     }
     if (new_hi != 0.0f || p.preserve_zeros != 0u) {
-      bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(qx, qz) > p.max_weight);
+      for (uint l = 0u; l < L32; ++l) { kx[l] ^= gx[l]; kz[l] ^= gz[l]; }
+      bool drop_w = (p.max_weight > 0u) && (word_weight<L32>(kx, kz) > p.max_weight);
       bool drop_c = (p.min_abs_coeff > 0.0f) && (fabs(new_hi) < p.min_abs_coeff);
       if (drop_w || drop_c) {
         my_drop += new_hi * new_hi;
         my_dcnt += 1u;
       } else {
         uint pos = atomic_fetch_add_explicit(&out_cnt1, 1u, memory_order_relaxed);
-        store_word<L32>(out_x, out_z, p.out_cap, os1 + pos, qx, qz);
+        store_word<L32>(out_x, out_z, p.out_cap, os1 + pos, kx, kz);
         out_c[os1 + pos] = new_hi;
       }
     }
+  }
   }
 
   float sd = simd_sum(my_drop);
@@ -859,8 +913,11 @@ kernel void rotate_merge_kernel(device const uint* in_x           [[buffer(0)]],
     uint c1 = atomic_load_explicit(&out_cnt1, memory_order_relaxed);
     out_len[b0] = c0;
     out_len[b1] = c1;
-    telem[b0].dropped_l2_sq += simd_drop[0] + simd_drop[1] + simd_drop[2] + simd_drop[3];
-    telem[b0].dropped_cnt += simd_dcnt[0] + simd_dcnt[1] + simd_dcnt[2] + simd_dcnt[3];
+    float dsum = 0.0f;
+    uint csum = 0u;
+    for (uint s = 0u; s < num_simds; ++s) { dsum += simd_drop[s]; csum += simd_dcnt[s]; }
+    telem[b0].dropped_l2_sq += dsum;
+    telem[b0].dropped_cnt += csum;
     telem[b0].in_terms += n0;
     telem[b1].in_terms += n1;
     telem[b0].out_terms += c0;
@@ -909,25 +966,34 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
     gz[l] = p.gz[l];
   }
 
+  uint hcap = choose_hcap(n0);
+  uint hmask = hcap - 1u;
+
   threadgroup atomic_uint ht[kHashCap];      // 8,192 B
   threadgroup float pair_a_lo[992];          // 3,968 B (total TG mem <= 16 KB -> 2x Apple7 occupancy)
   threadgroup float pair_a_hi[992];          // 3,968 B
   threadgroup atomic_uint out_cnt;
-  threadgroup float simd_drop[4];
-  threadgroup uint simd_dcnt[4];
+  threadgroup uint has_ac;
+  threadgroup float simd_drop[8];
+  threadgroup uint simd_dcnt[8];
 
-  for (uint i = tid; i < kHashCap; i += tgs) {
+  uint num_simds = tgs >> 5u;
+  for (uint i = tid; i < hcap; i += tgs) {
     atomic_store_explicit(&ht[i], kEmptySlot, memory_order_relaxed);
   }
   for (uint i = tid; i < n0; i += tgs) {
     pair_a_lo[i] = 0.0f;
     pair_a_hi[i] = 0.0f;
   }
-  if (tid == 0u) atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+  if (tid == 0u) {
+    atomic_store_explicit(&out_cnt, 0u, memory_order_relaxed);
+    has_ac = 0u;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   float my_drop = 0.0f;
   uint my_dcnt = 0u;
+  bool my_ac = false;
 
   for (uint local_id = tid; local_id < n0; local_id += tgs) {
     uint wx[L32], wz[L32];
@@ -961,7 +1027,7 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
 
     uint h = hash32_key<L32>(kx, kz);
     uint tag16 = (h >> 16u) & 0xFFFFu;
-    uint slot = h & kHashMask;
+    uint slot = h & hmask;
     uint my_entry = (tag16 << 16u) | local_id;
     uint owner_id = local_id;
 
@@ -989,18 +1055,21 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
           break;
         }
       }
-      slot = (slot + 1u) & kHashMask;
+      slot = (slot + 1u) & hmask;
     }
 
+    my_ac = true;
     if (p_is_lo) {
       pair_a_lo[owner_id] = c;
     } else {
       pair_a_hi[owner_id] = c;
     }
   }
+  if (my_ac) has_ac = 1u;
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  for (uint slot = tid; slot < kHashCap; slot += tgs) {
+  if (has_ac != 0u) {
+  for (uint slot = tid; slot < hcap; slot += tgs) {
     uint entry = atomic_load_explicit(&ht[slot], memory_order_relaxed);
     if (entry == kEmptySlot) continue;
     uint local_id = entry & 0xFFFFu;
@@ -1047,6 +1116,7 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
       }
     }
   }
+  }
 
   float sd = simd_sum(my_drop);
   uint sc = simd_sum(my_dcnt);
@@ -1058,8 +1128,11 @@ kernel void rotate_merge_delta0_kernel(device const uint* in_x           [[buffe
   if (tid == 0u) {
     uint c0 = atomic_load_explicit(&out_cnt, memory_order_relaxed);
     out_len[b] = c0;
-    telem[b].dropped_l2_sq += simd_drop[0] + simd_drop[1] + simd_drop[2] + simd_drop[3];
-    telem[b].dropped_cnt += simd_dcnt[0] + simd_dcnt[1] + simd_dcnt[2] + simd_dcnt[3];
+    float dsum = 0.0f;
+    uint csum = 0u;
+    for (uint s = 0u; s < num_simds; ++s) { dsum += simd_drop[s]; csum += simd_dcnt[s]; }
+    telem[b].dropped_l2_sq += dsum;
+    telem[b].dropped_cnt += csum;
     telem[b].in_terms += n0;
     telem[b].out_terms += c0;
   }
@@ -1095,12 +1168,15 @@ kernel void split_count_kernel(device const uint* in_x      [[buffer(0)]],
   }
   uint s0 = simd_sum(c0);
   uint s1 = simd_sum(c1);
-  threadgroup uint tg0[4], tg1[4];
+  threadgroup uint tg0[8], tg1[8];
   if (simd_lane == 0u) { tg0[simd_id] = s0; tg1[simd_id] = s1; }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
-    new_len[b] = tg0[0] + tg0[1] + tg0[2] + tg0[3];
-    new_len[b + p.num_buckets] = tg1[0] + tg1[1] + tg1[2] + tg1[3];
+    uint num_simds = tgs >> 5u;
+    uint a0 = 0u, a1 = 0u;
+    for (uint s = 0u; s < num_simds; ++s) { a0 += tg0[s]; a1 += tg1[s]; }
+    new_len[b] = a0;
+    new_len[b + p.num_buckets] = a1;
   }
 }
 
@@ -1181,7 +1257,7 @@ kernel void compact_slabs_kernel(device const uint* in_x      [[buffer(0)]],
 // ============================================================================
 
 template <uint L32>
-inline void build_post_bucket_ht(threadgroup atomic_uint (&ht)[kHashCap],
+inline uint build_post_bucket_ht(threadgroup atomic_uint (&ht)[kHashCap],
                                  device const uint* post_x,
                                  device const uint* post_z,
                                  ulong post_cap,
@@ -1189,7 +1265,9 @@ inline void build_post_bucket_ht(threadgroup atomic_uint (&ht)[kHashCap],
                                  uint post_len,
                                  uint tid,
                                  uint tgs) {
-  for (uint i = tid; i < kHashCap; i += tgs) {
+  uint hcap = choose_hcap(post_len);
+  uint hmask = hcap - 1u;
+  for (uint i = tid; i < hcap; i += tgs) {
     atomic_store_explicit(&ht[i], kEmptySlot, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1198,7 +1276,7 @@ inline void build_post_bucket_ht(threadgroup atomic_uint (&ht)[kHashCap],
     load_word<L32>(post_x, post_z, post_cap, post_start + j, wx, wz);
     uint h = hash32_key<L32>(wx, wz);
     uint tag16 = (h >> 16u) & 0xFFFFu;
-    uint slot = h & kHashMask;
+    uint slot = h & hmask;
     uint entry = (tag16 << 16u) | j;
     while (true) {
       uint expected = kEmptySlot;
@@ -1207,14 +1285,16 @@ inline void build_post_bucket_ht(threadgroup atomic_uint (&ht)[kHashCap],
         break;
       }
       if (expected == kEmptySlot) continue;
-      slot = (slot + 1u) & kHashMask;
+      slot = (slot + 1u) & hmask;
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  return hcap;
 }
 
 template <uint L32>
 inline float lookup_post_adj(threadgroup const atomic_uint (&ht)[kHashCap],
+                             uint hcap,
                              device const uint* post_x,
                              device const uint* post_z,
                              device const float* post_adj,
@@ -1224,10 +1304,11 @@ inline float lookup_post_adj(threadgroup const atomic_uint (&ht)[kHashCap],
                              thread const uint (&kx)[L32],
                              thread const uint (&kz)[L32]) {
   if (post_len == 0u) return 0.0f;
+  uint hmask = hcap - 1u;
   uint h = hash32_key<L32>(kx, kz);
   uint tag16 = (h >> 16u) & 0xFFFFu;
-  uint slot = h & kHashMask;
-  for (uint probe = 0u; probe < kHashCap; ++probe) {
+  uint slot = h & hmask;
+  for (uint probe = 0u; probe < hcap; ++probe) {
     uint entry = atomic_load_explicit(&ht[slot], memory_order_relaxed);
     if (entry == kEmptySlot) return 0.0f;
     if ((entry >> 16u) == tag16) {
@@ -1238,7 +1319,7 @@ inline float lookup_post_adj(threadgroup const atomic_uint (&ht)[kHashCap],
         return post_adj[post_start + j];
       }
     }
-    slot = (slot + 1u) & kHashMask;
+    slot = (slot + 1u) & hmask;
   }
   return 0.0f;
 }
@@ -1267,7 +1348,7 @@ kernel void vjp_simple_kernel(device const uint* pre_x         [[buffer(0)]],
   uint s_post = post_start[b];
 
   threadgroup atomic_uint ht[kHashCap];
-  build_post_bucket_ht<L32>(ht, post_x, post_z, p.post_cap, s_post, n_post, tid, tgs);
+  uint hcap = build_post_bucket_ht<L32>(ht, post_x, post_z, p.post_cap, s_post, n_post, tid, tgs);
 
   uint l0 = p.q0 >> 5u, m0 = 1u << (p.q0 & 31u);
   uint l1 = p.q1 >> 5u, m1 = 1u << (p.q1 & 31u);
@@ -1285,7 +1366,7 @@ kernel void vjp_simple_kernel(device const uint* pre_x         [[buffer(0)]],
       bool active = (((wx[l0] | wz[l0]) & m0) != 0u) || (((wx[l1] | wz[l1]) & m1) != 0u);
       scale = active ? p.damping : 1.0f;
     }
-    float ab = lookup_post_adj<L32>(ht, post_x, post_z, post_adj, p.post_cap, s_post, n_post, wx, wz);
+    float ab = lookup_post_adj<L32>(ht, hcap, post_x, post_z, post_adj, p.post_cap, s_post, n_post, wx, wz);
     pre_adj[s_pre + i] = scale * ab;
   }
 }
@@ -1333,10 +1414,10 @@ kernel void vjp_rotate_kernel(device const uint* pre_x         [[buffer(0)]],
 
   threadgroup atomic_uint ht0[kHashCap];  // 8 KB: post bucket b0
   threadgroup atomic_uint ht1[kHashCap];  // 8 KB: post bucket b1
-  threadgroup float simd_grad[4];
+  threadgroup float simd_grad[8];
 
-  build_post_bucket_ht<L32>(ht0, post_x, post_z, p.post_cap, sq0, n_post0, tid, tgs);
-  build_post_bucket_ht<L32>(ht1, post_x, post_z, p.post_cap, sq1, n_post1, tid, tgs);
+  uint hcap0 = build_post_bucket_ht<L32>(ht0, post_x, post_z, p.post_cap, sq0, n_post0, tid, tgs);
+  uint hcap1 = build_post_bucket_ht<L32>(ht1, post_x, post_z, p.post_cap, sq1, n_post1, tid, tgs);
 
   float my_grad = 0.0f;
   uint total_pre = n_pre0 + n_pre1;
@@ -1348,16 +1429,16 @@ kernel void vjp_rotate_kernel(device const uint* pre_x         [[buffer(0)]],
     int si = heisenberg_sign<L32>(gx, gz, wx, wz);
 
     float abar_p = from_b1
-                       ? lookup_post_adj<L32>(ht1, post_x, post_z, post_adj, p.post_cap, sq1, n_post1, wx, wz)
-                       : lookup_post_adj<L32>(ht0, post_x, post_z, post_adj, p.post_cap, sq0, n_post0, wx, wz);
+                       ? lookup_post_adj<L32>(ht1, hcap1, post_x, post_z, post_adj, p.post_cap, sq1, n_post1, wx, wz)
+                       : lookup_post_adj<L32>(ht0, hcap0, post_x, post_z, post_adj, p.post_cap, sq0, n_post0, wx, wz);
     if (si == 0) {
       pre_adj[src] = abar_p;
     } else {
       uint qx[L32], qz[L32];
       for (uint l = 0u; l < L32; ++l) { qx[l] = wx[l] ^ gx[l]; qz[l] = wz[l] ^ gz[l]; }
       float abar_q = from_b1
-                         ? lookup_post_adj<L32>(ht0, post_x, post_z, post_adj, p.post_cap, sq0, n_post0, qx, qz)
-                         : lookup_post_adj<L32>(ht1, post_x, post_z, post_adj, p.post_cap, sq1, n_post1, qx, qz);
+                         ? lookup_post_adj<L32>(ht0, hcap0, post_x, post_z, post_adj, p.post_cap, sq0, n_post0, qx, qz)
+                         : lookup_post_adj<L32>(ht1, hcap1, post_x, post_z, post_adj, p.post_cap, sq1, n_post1, qx, qz);
       float s = float(si);
       pre_adj[src] = p.ct * abar_p + s * p.st * abar_q;
       my_grad += pre_c[src] * (-p.st * abar_p + s * p.ct * abar_q);
@@ -1368,7 +1449,10 @@ kernel void vjp_rotate_kernel(device const uint* pre_x         [[buffer(0)]],
   if (simd_lane == 0u) simd_grad[simd_id] = sg;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
-    grad_partial[tg_id] = simd_grad[0] + simd_grad[1] + simd_grad[2] + simd_grad[3];
+    uint num_simds = tgs >> 5u;
+    float gsum = 0.0f;
+    for (uint s = 0u; s < num_simds; ++s) gsum += simd_grad[s];
+    grad_partial[tg_id] = gsum;
   }
 }
 
@@ -1403,8 +1487,8 @@ kernel void vjp_rotate_delta0_kernel(device const uint* pre_x         [[buffer(0
   for (uint l = 0u; l < L32; ++l) { gx[l] = p.gx[l]; gz[l] = p.gz[l]; }
 
   threadgroup atomic_uint ht[kHashCap];
-  threadgroup float simd_grad[4];
-  build_post_bucket_ht<L32>(ht, post_x, post_z, p.post_cap, sq, n_post, tid, tgs);
+  threadgroup float simd_grad[8];
+  uint hcap = build_post_bucket_ht<L32>(ht, post_x, post_z, p.post_cap, sq, n_post, tid, tgs);
 
   float my_grad = 0.0f;
   for (uint i = tid; i < n_pre; i += tgs) {
@@ -1412,13 +1496,13 @@ kernel void vjp_rotate_delta0_kernel(device const uint* pre_x         [[buffer(0
     uint wx[L32], wz[L32];
     load_word<L32>(pre_x, pre_z, p.pre_cap, src, wx, wz);
     int si = heisenberg_sign<L32>(gx, gz, wx, wz);
-    float abar_p = lookup_post_adj<L32>(ht, post_x, post_z, post_adj, p.post_cap, sq, n_post, wx, wz);
+    float abar_p = lookup_post_adj<L32>(ht, hcap, post_x, post_z, post_adj, p.post_cap, sq, n_post, wx, wz);
     if (si == 0) {
       pre_adj[src] = abar_p;
     } else {
       uint qx[L32], qz[L32];
       for (uint l = 0u; l < L32; ++l) { qx[l] = wx[l] ^ gx[l]; qz[l] = wz[l] ^ gz[l]; }
-      float abar_q = lookup_post_adj<L32>(ht, post_x, post_z, post_adj, p.post_cap, sq, n_post, qx, qz);
+      float abar_q = lookup_post_adj<L32>(ht, hcap, post_x, post_z, post_adj, p.post_cap, sq, n_post, qx, qz);
       float s = float(si);
       pre_adj[src] = p.ct * abar_p + s * p.st * abar_q;
       my_grad += pre_c[src] * (-p.st * abar_p + s * p.ct * abar_q);
@@ -1429,7 +1513,10 @@ kernel void vjp_rotate_delta0_kernel(device const uint* pre_x         [[buffer(0
   if (simd_lane == 0u) simd_grad[simd_id] = sg;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid == 0u) {
-    grad_partial[b] = simd_grad[0] + simd_grad[1] + simd_grad[2] + simd_grad[3];
+    uint num_simds = tgs >> 5u;
+    float gsum = 0.0f;
+    for (uint s = 0u; s < num_simds; ++s) gsum += simd_grad[s];
+    grad_partial[b] = gsum;
   }
 }
 
