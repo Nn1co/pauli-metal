@@ -4,7 +4,7 @@ using namespace metal;
 // ============================================================================
 // pauli-metal Apple7 Metal Compute Kernels (Option (b) F2-Linear Partitioning)
 // ============================================================================
-// Constraints locked in notes/builder-rules.md:
+// Apple7 hardware design invariants:
 // - Strictly 32-bit native ALUs & 32-bit atomics (NO FP64, NO 64-bit atomics).
 // - Word-Major SoA: x[l * cap + idx], z[l * cap + idx] for l in 0..(2*W - 1).
 // - Canonical-pair 8 KB TG hash: threadgroup atomic_uint ht[2048], 4B (tag16<<16)|local_id.
